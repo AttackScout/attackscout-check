@@ -1,0 +1,23 @@
+name: Changelog
+
+on:
+  pull_request:
+  push:
+    tags:
+      - 'v[0-9]+.[0-9]+.[0-9]+'
+
+permissions:
+  contents: read
+
+jobs:
+  changelog:
+    # Keep a Changelog format; on a version tag, that version must have its own section.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: CHANGELOG.md format
+        if: github.ref_type != 'tag'
+        run: sh scripts/check-changelog.sh
+      - name: Refuse a release without its CHANGELOG.md section
+        if: github.ref_type == 'tag'
+        run: sh scripts/check-changelog.sh "${GITHUB_REF_NAME}"
