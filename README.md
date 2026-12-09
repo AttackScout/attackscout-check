@@ -1,28 +1,73 @@
-# AttackScout Check
+# AttackScout External Check
 
-A GitHub Action that audits what the Internet sees of your domain (grade A to F, SSL certificate, DNS, SPF/DKIM/DMARC, deadlines, exposed software) and fails the workflow when it gets worse.
+[![CI](https://github.com/AttackScout/attackscout-check/actions/workflows/ci.yml/badge.svg)](https://github.com/AttackScout/attackscout-check/actions/workflows/ci.yml)
 
-Part of [AttackScout](https://attackscout.com/en?utm_source=github&utm_medium=repo&utm_campaign=attackscout-check): what an attacker can see of your site from the Internet, explained simply, with the fix.
+A free GitHub Action that checks, from your CI, what a stranger on the Internet sees of your deployed domain. No account, no API key, no token: plain public requests from the runner.
 
-## Get a free API key
-
-1. Create a key (free account, no card): [https://attackscout.com/espace/cles?utm_source=github-action&utm_medium=ci&utm_campaign=github-action-cle](https://attackscout.com/espace/cles?utm_source=github-action&utm_medium=ci&utm_campaign=github-action-cle). Channel `github_action`, scope `scans:write`. The key is shown once.
-2. Add it as the repository secret `ATTACKSCOUT_API_KEY` (Settings > Secrets and variables > Actions).
+It fails the job on a critical setting (expired or untrusted certificate, no HTTPS, a readable `.git` or `.env`) and writes a job summary with every issue and its fix.
 
 ## Usage
 
 ```yaml
-name: AttackScout
+name: External check
 on:
   push:
     branches: [main]
   schedule:
     - cron: '17 6 * * 1'
 jobs:
-  attackscout:
+  external-check:
     runs-on: ubuntu-latest
     steps:
       - uses: AttackScout/attackscout-check@v1
+        with:
+          domain: example.com
+```
+
+No checkout is needed. Run it after your deploy step to catch a regression before your users or an attacker do.
+
+## What it checks
+
+| Family | Check | Severity when failing |
+|---|---|---|
+| TLS | HTTPS answers on port 443 | critical |
+| TLS | Certificate trusted, not expired, more than 7 days left | critical |
+| TLS | Certificate more than 21 days left | medium |
+| TLS | TLS 1.2 or 1.3 negotiated / TLS 1.3 available | high / low |
+| Headers | `Strict-Transport-Security` present, max-age of 180 days or more | high / low |
+| Headers | `Content-Security-Policy` | medium |
+| Headers | `X-Frame-Options` or CSP `frame-ancestors` | medium |
+| Headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy` | low |
+| Headers | `http://` redirects to `https://` | medium |
+| Email | DMARC record present / policy stronger than `p=none` | high / medium |
+| Email | SPF record | medium |
+| Disclosure | `/.well-known/security.txt` with a `Contact` field (RFC 9116) | low |
+| Exposure | `/.git/HEAD`, `/.git/config`, `/.env` publicly readable | critical |
+
+An exposed file only counts when its content proves it (a `ref:` line, a `[core]` section, `KEY=value` lines): a single-page app that answers every path with its HTML is not flagged.
+
+## Requests made
+
+Each run sends, to the domain you name only: two TXT lookups (`_dmarc` and the domain), one TLS handshake, and six `GET` requests (home page over HTTPS and HTTP, `security.txt`, three well-known file paths). Bodies are read up to 4 KB. Redirects on the file paths are not followed. User agent: `attackscout-external-check/1.1`.
+
+## Inputs
+
+| Input | Default | Meaning |
+|---|---|---|
+| `domain` | required | Domain to check |
+| `fail-on-severity` | `critical` | `low`, `medium`, `high`, `critical` or `none` |
+| `timeout-seconds` | `90` | Overall timeout |
+| `api-key` | empty | Optional: run the full AttackScout audit instead (see below) |
+
+Outputs: `mode`, `failed-count`, `worst-severity`, `passed`, and with an API key `grade` and `scan-id`.
+
+## Full audit, optional
+
+The job summary links to the [full audit](https://attackscout.com/en?utm_source=github-action&utm_medium=ci&utm_campaign=external-check): grade A to F, deadlines (certificate, domain, end-of-life software), exposed software versions and the explanation of each fix.
+
+To run that audit in CI, create a free API key (no card) at [attackscout.com](https://attackscout.com/espace/cles?utm_source=github-action&utm_medium=ci&utm_campaign=github-action-cle) with scope `scans:write`, store it as the secret `ATTACKSCOUT_API_KEY`, and add:
+
+```yaml
         with:
           domain: example.com
           api-key: ${{ secrets.ATTACKSCOUT_API_KEY }}
@@ -30,30 +75,17 @@ jobs:
           fail-on-severity: critical
 ```
 
-No checkout is needed. The job summary lists the findings and the upcoming deadlines.
-
-## Inputs
-
-| Input | Default | Meaning |
-|---|---|---|
-| `domain` | required | Domain to audit |
-| `api-key` | required | API key, from a secret |
-| `min-grade` | `C` | Lowest accepted grade, A (best) to F. Empty: no threshold |
-| `fail-on-severity` | `none` | `low`, `medium`, `high`, `critical`, `blocking` or `none` |
-| `fail-on-partial` | `false` | Fail when the grade is partial |
-| `api-url` | `https://attackscout.com` | API base URL |
-| `timeout-seconds` | `90` | Request timeout |
-
-Outputs: `grade`, `failed-count`, `worst-severity`.
-
-## Limits
-
-Free account quotas, per API key: 600 requests per hour and 100 audit requests per day (300 per day across all the keys of an account). A result less than 24 hours old is served from cache and still counts. Over quota the API answers HTTP 429 with a `Retry-After` header.
+With a key, `min-grade` (default `C`), `fail-on-partial` and `api-url` apply. Free quotas per key: 600 requests per hour, 100 audits per day.
 
 ## Privacy
 
-No tracker, no telemetry, nothing stored on your machine. The only data sent is the domain name you ask about, with your API key, to `https://attackscout.com`. The audit only reads what is public.
+No tracker, no telemetry. Without a key, nothing leaves the runner except the requests listed above, to the domain you name. With a key, only the domain name is sent to `https://attackscout.com`.
+
+## Related
+
+- [attackscout-cli](https://github.com/AttackScout/attackscout-cli): the same public view from a terminal.
+- [attackscout-agent-action](https://github.com/AttackScout/attackscout-agent-action): scan a server or repository from the inside.
 
 ## License
 
-MIT
+[MIT](LICENSE)

@@ -1,47 +1,50 @@
-name: 'AttackScout Check'
-description: 'Audit the public Internet exposure of a domain (grade, DMARC, certificate, deadlines). Fails the job below a threshold.'
+name: 'AttackScout External Check'
+description: 'Check what a stranger sees of your deployed domain: headers, TLS, DMARC, security.txt, exposed files. No account.'
 author: 'AttackScout'
 branding:
   icon: 'shield'
   color: 'blue'
 inputs:
   domain:
-    description: 'Domain to audit, for example example.com.'
+    description: 'Domain to check, for example example.com.'
     required: true
+  fail-on-severity:
+    description: 'Fail if an issue has this severity or worse: low, medium, high, critical, blocking, or none. Empty: critical without api-key, none with it.'
+    required: false
+    default: ''
   api-key:
-    description: 'AttackScout API key (as_live_...), from a secret. Scope scans:write is required.'
-    required: true
+    description: 'Optional AttackScout API key (as_live_...), from a secret. Without it the action runs its own public checks; with it, it runs the full audit with a grade A to F.'
+    required: false
+    default: ''
   min-grade:
-    description: 'Lowest accepted grade (A best, F worst). The job fails below it. Empty: no grade threshold.'
+    description: 'With api-key only. Lowest accepted grade (A best, F worst). Empty: no grade threshold.'
     required: false
     default: 'C'
-  fail-on-severity:
-    description: 'Fail if a failed check has this severity or worse: low, medium, high, critical, blocking, or none.'
-    required: false
-    default: 'none'
   fail-on-partial:
-    description: 'Fail when the grade is partial (fewer than 70 percent of checks verified).'
+    description: 'With api-key only. Fail when the grade is partial (fewer than 70 percent of checks verified).'
     required: false
     default: 'false'
   api-url:
-    description: 'API base URL.'
+    description: 'With api-key only. API base URL.'
     required: false
     default: 'https://attackscout.com'
   timeout-seconds:
-    description: 'Request timeout in seconds.'
+    description: 'Overall timeout in seconds.'
     required: false
     default: '90'
 outputs:
+  mode:
+    description: 'external (keyless checks) or api (full audit).'
   grade:
-    description: 'Grade from A to F, empty if partial.'
+    description: 'Grade from A to F with api-key, empty otherwise or if partial.'
   failed-count:
     description: 'Number of failed checks.'
   worst-severity:
     description: 'Worst severity among failed checks, empty if none.'
   scan-id:
-    description: 'Audit identifier.'
+    description: 'Audit identifier, with api-key only.'
   passed:
     description: 'true if the thresholds are met.'
 runs:
-  using: 'node20'
+  using: 'node24'
   main: 'src/main.js'

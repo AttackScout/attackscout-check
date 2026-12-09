@@ -1,5 +1,5 @@
 'use strict';
-const { PRICING_URL } = require('./links');
+const { PRICING_URL, AUDIT_URL } = require('./links');
 
 const GRADES = ['A', 'B', 'C', 'D', 'E', 'F'];
 const SEVERITIES = ['info', 'low', 'medium', 'high', 'critical', 'blocking'];
@@ -93,4 +93,40 @@ function summary(result, verdict, opts, siteUrl) {
   return lines.join('\n');
 }
 
-module.exports = { parseOptions, normalizeDomain, evaluate, summary, GRADES, SEVERITIES };
+// Mode sans clé : constats locaux, seuil de gravité seulement.
+function evaluateExternal(findings, failOnSeverity) {
+  const failed = findings.filter((f) => f.severity !== 'info');
+  const worst = worstSeverity(failed);
+  const reasons = [];
+  if (failOnSeverity !== 'none') {
+    const limit = SEVERITIES.indexOf(failOnSeverity);
+    const hits = failed.filter((f) => SEVERITIES.indexOf(f.severity) >= limit);
+    for (const f of hits) reasons.push(`${f.severity}: ${f.title}`);
+  }
+  return { passed: reasons.length === 0, reasons, failed, worst };
+}
+
+function externalSummary(domain, verdict, failOnSeverity) {
+  const lines = [
+    `## AttackScout External Check: ${esc(domain)}`,
+    '',
+    `${verdict.passed ? 'PASSED' : 'FAILED'} - ${verdict.failed.length} issue(s) visible from the Internet` +
+      (verdict.worst ? `, worst severity **${verdict.worst}**` : ''),
+    '',
+    `Threshold: fail-on-severity ${failOnSeverity}`,
+    '',
+  ];
+  if (verdict.failed.length) {
+    lines.push('| Severity | Family | Issue | Fix |', '|---|---|---|---|');
+    const sorted = [...verdict.failed].sort((a, b) => SEVERITIES.indexOf(b.severity) - SEVERITIES.indexOf(a.severity));
+    for (const f of sorted) lines.push(`| ${esc(f.severity)} | ${esc(f.family)} | ${esc(f.title)} | ${esc(f.fix)} |`);
+    lines.push('');
+  } else {
+    lines.push('No issue found in headers, TLS, DMARC/SPF, security.txt and exposed files.', '');
+  }
+  lines.push('Checked with plain public requests (DNS, one TLS handshake, a few GET), no account.', '');
+  lines.push(`[Full audit of ${esc(domain)}: grade A to F, deadlines, exposed software](${AUDIT_URL})`);
+  return lines.join('\n');
+}
+
+module.exports = { parseOptions, normalizeDomain, evaluate, summary, evaluateExternal, externalSummary, GRADES, SEVERITIES };

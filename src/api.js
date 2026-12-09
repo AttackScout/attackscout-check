@@ -11,7 +11,7 @@ async function runScan({ apiUrl, apiKey, domain, timeoutMs, fetchImpl = fetch })
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
-        'User-Agent': 'attackscout-github-action/0.1',
+        'User-Agent': 'attackscout-github-action/1.1',
       },
       body: JSON.stringify({ domain }),
       signal: AbortSignal.timeout(timeoutMs),

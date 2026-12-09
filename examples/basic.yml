@@ -1,5 +1,5 @@
-# Audit after each deploy and every Monday; fail below grade C or on a critical finding.
-name: AttackScout
+# Check the deployed domain after each deploy and every Monday. No account needed.
+name: External check
 on:
   push:
     branches: [main]
@@ -9,15 +9,13 @@ on:
 permissions:
   contents: read
 jobs:
-  attackscout:
+  external-check:
     runs-on: ubuntu-latest
     steps:
-      - id: audit
+      - id: check
         uses: AttackScout/attackscout-check@v1
         with:
           domain: example.com
-          api-key: ${{ secrets.ATTACKSCOUT_API_KEY }}
-          min-grade: C
           fail-on-severity: critical
-      - run: echo "Grade ${{ steps.audit.outputs.grade }}"
+      - run: echo "${{ steps.check.outputs.failed-count }} issue(s), worst ${{ steps.check.outputs.worst-severity }}"
         if: always()

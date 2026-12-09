@@ -13,7 +13,7 @@ for (const f of files) {
   if (r.status !== 0) { bad++; console.error(r.stderr); }
 }
 const yml = fs.readFileSync(path.join(root, 'action.yml'), 'utf8');
-for (const key of ['name:', 'description:', 'runs:', "using: 'node20'", "main: 'src/main.js'", 'branding:', 'icon:', 'color:']) {
+for (const key of ['name:', 'description:', 'runs:', "using: 'node24'", "main: 'src/main.js'", 'branding:', 'icon:', 'color:']) {
   if (!yml.includes(key)) { bad++; console.error(`action.yml: missing ${key}`); }
 }
 const main = yml.match(/main: '([^']+)'/);
