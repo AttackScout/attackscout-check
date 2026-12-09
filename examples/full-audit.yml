@@ -11,7 +11,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: audit
-        uses: AttackScout/attackscout-check@v1
+        uses: AttackScout/attackscout-check@v1.1.0
         with:
           domain: example.com
           api-key: ${{ secrets.ATTACKSCOUT_API_KEY }}
