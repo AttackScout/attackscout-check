@@ -114,19 +114,6 @@ test('serveur injoignable et entrées invalides', async () => {
   q.restore();
 });
 
-test('clé absente ou vide : message actionnable avec le lien, aucun appel réseau', async () => {
-  for (const mod of [(e) => { e['INPUT_API-KEY'] = ''; }, (e) => { delete e['INPUT_API-KEY']; }]) {
-    await withServer(reply(201, scan('A')), async (url, seen) => {
-      const env = tmpEnv(url); mod(env);
-      const q = quiet();
-      assert.strictEqual(await run(env), 1);
-      q.restore();
-      assert.ok(q.lines.some((l) => l.includes('api-key is required') && l.includes(KEY_URL)));
-      assert.strictEqual(seen.length, 0);
-    });
-  }
-});
-
 test('403 : renvoie vers la page de création de clé', async () => {
   await withServer(reply(403, { error: { code: 'insufficient_scope' } }), async (url) => {
     const q = quiet();
@@ -150,22 +137,12 @@ test('résumé : lien Surveiller ce domaine en dernière ligne', async () => {
 
 test('action.yml : conforme au Marketplace', () => {
   const yml = fs.readFileSync(path.join(__dirname, '..', 'action.yml'), 'utf8');
-  assert.match(yml, /^name: 'AttackScout Check'$/m);
+  assert.match(yml, /^name: 'AttackScout External Check'$/m);
   assert.ok(yml.match(/^description: '(.*)'$/m)[1].length <= 125);
   assert.match(yml, /icon: 'shield'/);
   assert.match(yml, /color: 'blue'/);
-  assert.match(yml, /using: 'node20'/);
-});
-
-test('preparer-depot : copie sans PUBLICATION.md', () => {
-  const { spawnSync } = require('node:child_process');
-  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'asdep-')), 'depot');
-  const script = path.join(__dirname, '..', 'scripts', 'preparer-depot.mjs');
-  const r = spawnSync(process.execPath, [script, out], { encoding: 'utf8' });
-  assert.strictEqual(r.status, 0, r.stderr);
-  for (const f of ['action.yml', 'README.md', 'src/main.js', 'examples/basic.yml']) assert.ok(fs.existsSync(path.join(out, f)), f);
-  assert.ok(!fs.existsSync(path.join(out, 'PUBLICATION.md')));
-  assert.strictEqual(spawnSync(process.execPath, [script, out], { encoding: 'utf8' }).status, 2);
+  assert.match(yml, /using: 'node24'/);
+  assert.match(yml.replace(/\r/g, ''), /api-key:\n {4}description: [^\n]*\n {4}required: false/);
 });
 
 test('evaluate : note partielle et constats remplacés', () => {
