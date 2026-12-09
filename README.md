@@ -19,7 +19,7 @@ jobs:
   external-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: AttackScout/attackscout-check@v1
+      - uses: AttackScout/attackscout-check@v1.1.0
         with:
           domain: example.com
 ```
