@@ -1,6 +1,9 @@
 # AttackScout External Check
 
 [![CI](https://github.com/AttackScout/attackscout-check/actions/workflows/ci.yml/badge.svg)](https://github.com/AttackScout/attackscout-check/actions/workflows/ci.yml)
+[![Domain grade by AttackScout](https://attackscout.com/api/v1/grade/attackscout.com.svg)](https://attackscout.com/d/attackscout.com?src=badge&utm_source=github-readme&utm_medium=readme&utm_campaign=attackscout-check)
+
+**See also:** [Pathly](https://pathlyhq.com/?utm_source=github-readme&utm_medium=readme&utm_campaign=attackscout-check), checkout and user-journey monitoring for online shops.
 
 A free GitHub Action that checks, from your CI, what a stranger on the Internet sees of your deployed domain. No account, no API key, no token: plain public requests from the runner.
 
