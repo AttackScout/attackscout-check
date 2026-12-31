@@ -5,22 +5,23 @@
 // Known sensitive files are looked for only when the person running the action
 // declares that the site is theirs (ownSite).
 const dns = require('node:dns').promises;
-const net = require('node:net');
 const tls = require('node:tls');
 const { version } = require('../package.json');
 const { parseRobots } = require('./robots');
+const { redirectTarget } = require('./redirect');
 
 const UA = `attackscout-external-check/${version} (+https://github.com/AttackScout/attackscout-check)`;
 const GAP_MS = 1000; // one request per second and per host name
 const MAX_REDIRECTS = 5;
-const TEXT_BYTES = 4096; // security.txt, robots.txt
-const FILE_BYTES = 512; // sensitive files: just enough to recognise them
+const TEXT_BYTES = 4096; // security.txt
+const ROBOTS_BYTES = 500 * 1024; // robots.txt: the minimum RFC 9309 asks to parse
 
 // Sensitive files: the first bytes must prove the leak, so a soft 404 page never counts.
+// bytes: read at most. A .env often starts with a long comment.
 const SENSITIVE = [
-  { path: '/.git/HEAD', id: 'git_head_exposed', proof: (b) => /^ref: refs\/|^[0-9a-f]{40}\s*$/.test(b.trim()) },
-  { path: '/.git/config', id: 'git_config_exposed', proof: (b) => /^\s*\[core\]/m.test(b) && !/<html/i.test(b) },
-  { path: '/.env', id: 'env_file_exposed', proof: (b) => !/<(html|body|!doctype)/i.test(b) && /^[A-Z][A-Z0-9_]{2,}=/m.test(b) },
+  { path: '/.git/HEAD', bytes: 512, id: 'git_head_exposed', proof: (b) => /^ref: refs\/|^[0-9a-f]{40}\s*$/.test(b.trim()) },
+  { path: '/.git/config', bytes: 512, id: 'git_config_exposed', proof: (b) => /^\s*\[core\]/m.test(b) && !/<html/i.test(b) },
+  { path: '/.env', bytes: 4096, id: 'env_file_exposed', proof: (b) => !/<(html|body|!doctype)/i.test(b) && /^[A-Z][A-Z0-9_]{2,}=/m.test(b) },
 ];
 
 async function timed(promise, ms) {
@@ -87,14 +88,6 @@ async function firstBytes(res, max) {
   return Buffer.concat(chunks).subarray(0, max).toString('utf8');
 }
 
-// Where a redirect leads, or an error: web addresses by name only, never an IP.
-function redirectTarget(location, from) {
-  const next = new URL(location, from);
-  if (!/^https?:$/.test(next.protocol)) throw new Error('redirect to a non-web address');
-  if (net.isIP(next.hostname.replace(/^\[|\]$/g, ''))) throw new Error('redirect to an IP address');
-  return next.href;
-}
-
 // read: bytes of the body to read (0: none). partial: ask for these bytes only.
 async function get(web, url, { read = 0, partial = false, follow = false } = {}) {
   try {
@@ -111,28 +104,41 @@ async function get(web, url, { read = 0, partial = false, follow = false } = {})
       if (!wanted && res.body) await res.body.cancel().catch(() => {});
       if (!follow || !location) return { ok: true, status: res.status, url, headers: res.headers, body };
       if (hop >= MAX_REDIRECTS) throw new Error('too many redirects');
-      url = redirectTarget(location, url);
+      url = await redirectTarget(location, url, web);
     }
   } catch (e) {
     return { ok: false, error: e.message };
   }
 }
 
+const blocked = (r) => !r.ok || r.status === 429 || r.status >= 500 || Boolean(r.headers.get('cf-mitigated'));
+const isPage = (body) => /^\s*(<!--[^]*?-->\s*)*<(!doctype html|html|head|body)\b/i.test(body);
+
 // present, absent or unknown. The bytes read are dropped here: never returned, shown or kept.
-function fileState(r, proof) {
-  if (!r.ok || r.status === 429 || r.status >= 500 || r.headers.get('cf-mitigated')) return 'unknown';
-  return (r.status === 200 || r.status === 206) && proof(r.body) ? 'present' : 'absent';
+// absent needs a proof too: a clear "not found", a refusal from a site that answers
+// otherwise, or an HTML page. Anything else (redirect, unrecognised content) is unknown.
+function fileState(r, proof, homeAnswers) {
+  if (blocked(r)) return 'unknown';
+  if (r.status === 200 || r.status === 206) {
+    if (proof(r.body)) return 'present';
+    return isPage(r.body) ? 'absent' : 'unknown';
+  }
+  if (r.status === 404 || r.status === 410) return 'absent';
+  return r.status === 403 && homeAnswers ? 'absent' : 'unknown';
 }
 
-async function sensitiveFiles(web, base) {
-  const robots = await get(web, `${base}/robots.txt`, { read: TEXT_BYTES, follow: true });
-  // RFC 9309: robots.txt missing, everything is allowed; in error, nothing is.
-  const allowed = !robots.ok || robots.status >= 500 || robots.status === 429 ? () => false : parseRobots(robots.body);
+async function sensitiveFiles(web, base, home) {
+  const homeAnswers = !blocked(home) && home.status >= 200 && home.status < 300;
+  const robots = await get(web, `${base}/robots.txt`, { read: ROBOTS_BYTES, follow: true });
+  // RFC 9309: no robots.txt (4xx), everything is allowed. Unreachable or in error,
+  // nothing is requested, and the files are "unknown": robots.txt did not refuse them.
+  const readable = !blocked(robots) && (robots.status < 300 || robots.status >= 400);
+  const allowed = readable ? parseRobots(robots.body) : null;
   const files = [];
-  for (const { path, id, proof } of SENSITIVE) {
-    const state = allowed(path)
-      ? fileState(await get(web, base + path, { read: FILE_BYTES, partial: true }), proof)
-      : 'robots';
+  for (const { path, id, bytes, proof } of SENSITIVE) {
+    let state = 'unknown';
+    if (allowed && !allowed(path)) state = 'robots';
+    else if (allowed) state = fileState(await get(web, base + path, { read: bytes, partial: true }), proof, homeAnswers);
     files.push({ path, id, state });
   }
   return files;
@@ -141,16 +147,17 @@ async function sensitiveFiles(web, base) {
 // Collects raw observations. Every dependency can be replaced in tests.
 async function observe(domain, {
   fetchImpl = fetch, resolveTxt = dns.resolveTxt, probeTls = tlsProbe,
+  lookup = (host) => dns.lookup(host, { all: true }),
   timeoutMs = 15000, totalMs = 90000, gapMs = GAP_MS, ownSite = false,
 } = {}) {
   const base = `https://${domain}`;
-  const web = { fetchImpl, timeoutMs, deadline: performance.now() + totalMs, pace: pacer(gapMs) };
+  const web = { site: domain, lookup: (host) => timed(lookup(host), timeoutMs), fetchImpl, timeoutMs, deadline: performance.now() + totalMs, pace: pacer(gapMs) };
   const pages = async () => {
     const home = await get(web, `${base}/`, { follow: true });
     const plain = await get(web, `http://${domain}/`);
     const secTxt = await get(web, `${base}/.well-known/security.txt`, { read: TEXT_BYTES, follow: true });
     // files: null when nobody declared the site as theirs, nothing was looked for.
-    const files = ownSite ? await sensitiveFiles(web, base) : null;
+    const files = ownSite ? await sensitiveFiles(web, base, home) : null;
     return { home, plain, secTxt, files };
   };
   const [tlsInfo, dmarc, spf, seen] = await Promise.all([
@@ -196,7 +203,7 @@ function analyze(o, now = new Date()) {
     if (!h.get('x-frame-options') && !/frame-ancestors/i.test(csp)) out.push(finding('clickjacking_unprotected', 'headers', 'medium', 'No X-Frame-Options and no CSP frame-ancestors', "Add Content-Security-Policy: frame-ancestors 'self'"));
     if (!h.get('referrer-policy')) out.push(finding('referrer_policy_missing', 'headers', 'low', 'No Referrer-Policy header', 'Add Referrer-Policy: strict-origin-when-cross-origin'));
   } else if (t.ok && t.authorized) {
-    out.push(finding('homepage_unreachable', 'headers', 'high', `Home page did not answer over HTTPS (${(o.home && o.home.error) || 'error'})`, 'Check that the site answers on https://.'));
+    out.push(finding('headers_unknown', 'headers', 'info', `Security headers: the home page could not be read over HTTPS (${(o.home && o.home.error) || 'error'})`, 'Check that the site answers on https://, or name the domain it redirects to.'));
   }
 
   const p = o.plain;
@@ -215,13 +222,15 @@ function analyze(o, now = new Date()) {
       if (pol === 'none' || !pol) out.push(finding('dmarc_not_enforced', 'email', 'medium', 'DMARC policy is p=none (monitoring only)', 'Move to p=quarantine, then p=reject, once reports are clean.'));
     }
   }
+  if (o.spf === null) out.push(finding('spf_unknown', 'email', 'info', 'SPF lookup failed (DNS error)', 'Retry later.'));
   if (Array.isArray(o.spf) && !o.spf.some((r) => /^v=spf1/i.test(r.trim()))) out.push(finding('spf_missing', 'email', 'medium', 'No SPF record', 'Publish a TXT record: v=spf1 -all if the domain sends no email, otherwise list your senders.'));
 
   const s = o.secTxt;
-  if (!(s && s.ok && s.status === 200 && /^contact:/im.test(s.body) && !/<html/i.test(s.body))) out.push(finding('security_txt_missing', 'disclosure', 'low', 'No /.well-known/security.txt with a Contact field', 'Publish security.txt (RFC 9116) with Contact and Expires.'));
+  if (s && (!s.ok || s.status === 429 || s.status >= 500)) out.push(finding('security_txt_unknown', 'disclosure', 'info', `security.txt: no usable answer (${s.error || s.status})`, 'Retry later.'));
+  else if (!(s && s.ok && s.status === 200 && /^contact:/im.test(s.body) && !/<html/i.test(s.body))) out.push(finding('security_txt_missing', 'disclosure', 'low', 'No /.well-known/security.txt with a Contact field', 'Publish security.txt (RFC 9116) with Contact and Expires.'));
 
   for (const f of o.files || []) {
-    if (f.state === 'present') out.push(finding(f.id, 'exposure', 'critical', `${f.path} is publicly readable`, `Block ${f.path} in the web server and rotate any secret it contains.`));
+    if (f.state === 'present') out.push(finding(f.id, 'exposure', 'critical', `${f.path} is publicly readable`, `First remove ${f.path} from the web root or block it in the web server. Then change every secret it contained, purge the cache and read the access logs.`));
   }
   return out;
 }

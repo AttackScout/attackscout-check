@@ -18,11 +18,11 @@ async function runExternal(env, domain, deps) {
   const { failOnSeverity } = parseOptions({ failOnSeverity: input('fail-on-severity', env) || 'critical' });
   const ownSite = parseOwnSite(input('i-own-this-site', env));
   if (ownSite) {
-    console.log(`i-own-this-site: you declare that ${domain} is yours, or that its owner authorised you in writing. Looking for /.git/HEAD, /.git/config and /.env: only "present" or "absent" is reported, never the content.`);
+    console.log(`i-own-this-site: you declare that ${domain} is yours, or that its owner authorised you in writing. Looking for /.git/HEAD, /.git/config and /.env: only "present", "absent", "could not be checked" or "not checked (robots.txt)" is reported, never the content.`);
   } else {
     console.log(`::notice title=Sensitive files not checked::${WHY_NOT_CHECKED} If this site is yours, set i-own-this-site: true to look for .git and .env`);
   }
-  const totalMs = (Number(input('timeout-seconds', env)) || 90) * 1000;
+  const totalMs = Math.max(Number(input('timeout-seconds', env)) || 90, 1) * 1000;
   const obs = await observe(domain, { timeoutMs: Math.min(totalMs, 60000) / 4, totalMs, ownSite, ...deps });
   const findings = analyze(obs);
   const verdict = evaluateExternal(findings, failOnSeverity);
@@ -35,8 +35,9 @@ async function runExternal(env, domain, deps) {
   if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, externalSummary(domain, verdict, failOnSeverity, obs.files) + '\n');
   console.log(`AttackScout External Check: ${domain}, ${verdict.failed.length} issue(s), worst ${verdict.worst || 'none'}`);
   for (const f of verdict.failed) console.log(`${verdict.reasons.some((r) => r.endsWith(f.title)) ? '::error' : '::warning'} title=${f.id}::${f.title}. Fix: ${f.fix}`);
+  for (const f of verdict.unverified) console.log(`::warning title=${f.id}::Could not be checked, this is not a pass. ${f.title}`);
   for (const f of obs.files || []) {
-    if (f.state === 'unknown') console.log(`::warning title=${f.id}::${f.path} could not be checked: this is not a pass`);
+    if (f.state === 'unknown') console.log(`::warning title=${f.id}::${f.path} could not be checked: this is not a pass, and it does not fail the job`);
     if (f.state === 'robots') console.log(`::notice title=${f.id}::${f.path} not checked: robots.txt disallows it`);
   }
   return verdict.passed ? 0 : 1;

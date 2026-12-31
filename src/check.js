@@ -108,6 +108,7 @@ function summary(result, verdict, opts, siteUrl) {
 }
 
 // Mode sans clé : constats locaux, seuil de gravité seulement.
+// Gravité info : non vérifiable, affiché, sans effet sur le résultat.
 function evaluateExternal(findings, failOnSeverity) {
   const failed = findings.filter((f) => f.severity !== 'info');
   const worst = worstSeverity(failed);
@@ -117,7 +118,8 @@ function evaluateExternal(findings, failOnSeverity) {
     const hits = failed.filter((f) => SEVERITIES.indexOf(f.severity) >= limit);
     for (const f of hits) reasons.push(`${f.severity}: ${f.title}`);
   }
-  return { passed: reasons.length === 0, reasons, failed, worst };
+  const unverified = findings.filter((f) => f.severity === 'info');
+  return { passed: reasons.length === 0, reasons, failed, worst, unverified };
 }
 
 const FILE_STATES = { present: '**present**', absent: 'absent', unknown: 'could not be checked', robots: 'not checked (robots.txt)' };
@@ -128,7 +130,7 @@ const WHY_NOT_CHECKED = "Looking for private files without the owner's agreement
 // What was done about the sensitive files, in one line.
 function filesLine(files) {
   if (!files) return 'Sensitive files (`.git`, `.env`): **not checked**. ' + WHY_NOT_CHECKED + ' If this site is yours, set `i-own-this-site: true` to check them.';
-  return `Sensitive files, declared as your own site: ${files.map((f) => `\`${f.path}\` ${FILE_STATES[f.state]}`).join(', ')}.`;
+  return `Sensitive files, declared as your own site: ${files.map((f) => `\`${f.path}\` ${FILE_STATES[f.state]}`).join(', ')}.${files.some((f) => f.state !== 'present' && f.state !== 'absent') ? ' A file that could not be checked, or was not, is not a pass and does not fail the job.' : ''}`;
 }
 
 function externalSummary(domain, verdict, failOnSeverity, files = null) {
@@ -147,7 +149,12 @@ function externalSummary(domain, verdict, failOnSeverity, files = null) {
     for (const f of sorted) lines.push(`| ${esc(f.severity)} | ${esc(f.family)} | ${esc(f.title)} | ${esc(f.fix)} |`);
     lines.push('');
   } else {
-    lines.push('No issue found in headers, TLS, DMARC/SPF and security.txt.', '');
+    lines.push(`No issue found in ${verdict.unverified.length ? 'what could be checked' : 'headers, TLS, DMARC/SPF and security.txt'}.`, '');
+  }
+  if (verdict.unverified.length) {
+    lines.push('Could not be checked, which is not a pass and does not fail the job:', '');
+    for (const f of verdict.unverified) lines.push(`- ${esc(f.title)}. ${esc(f.fix)}`);
+    lines.push('');
   }
   lines.push(filesLine(files), '');
   lines.push('Checked with plain public requests (DNS, one TLS handshake, a few GET), no account.', '');

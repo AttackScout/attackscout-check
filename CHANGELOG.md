@@ -14,20 +14,25 @@ Every release has its own section: the CI refuses a version tag without one
 ### Added
 
 - `i-own-this-site` input. Set it to `true` to declare that the site is yours, or that its owner authorised you in writing: the action then looks for a public `/.git/HEAD`, `/.git/config` and `/.env`.
-- The job summary says whether these files were checked, why not when they were not, and, for each one, present, absent, could not be checked, or not checked because of `robots.txt`.
+- The job summary says whether these files were checked, why not when they were not, and, for each one, present, absent, could not be checked, or not checked because of `robots.txt`. Only "present" can fail the job.
+- The summary lists what could not be checked (home page, `security.txt`, DMARC, SPF). It does not fail the job.
 
 ### Changed
 
 - **Without `i-own-this-site: true`, the action no longer looks for `.git` and `.env`.** Version 1.1.0 requested them on any domain, with no declaration from the person running it. This was contrary to the AttackScout rules, which reserve these files for a domain whose owner agreed. If you relied on this check for your own site, add the input.
 - One request per second at most, per host name. Version 1.1.0 sent its six requests at the same time. A run now takes about 3 seconds, 7 with your own site.
-- `robots.txt` is read before the sensitive files, and respected.
-- At most five redirects are followed, never to an IP address. IP addresses and ports are refused as `domain`.
+- `robots.txt` is read before the sensitive files, up to 500 KB. A path it disallows is not requested. If `robots.txt` cannot be read (no answer, 429, server error), none of the files is requested and they are reported as "could not be checked".
+- At most five redirects are followed, only within the same site: the domain, with or without `www`, and its subdomains. A redirect to another site, an IP address, an internal name or address, a port or a sensitive path is refused. **If your domain redirects to another one, name the final domain**, otherwise its headers are "could not be checked".
+- IP addresses and ports are refused as `domain`.
+- A home page that cannot be read over HTTPS is "could not be checked", no longer an issue of high severity. A port 443 that does not answer is still critical.
 - The user agent carries the exact version.
 
 ### Fixed
 
-- The README of 1.1.0 said that bodies were read up to 4 KB: they were downloaded in full, then cut. Reading now really stops: 512 bytes for a sensitive file, 4 KB for `security.txt`, nothing for the home page.
-- A sensitive file that could not be checked (timeout, server error, bot challenge) was silently counted as not exposed. It is now reported as not checked.
+- The README of 1.1.0 said that bodies were read up to 4 KB: they were downloaded in full, then cut. Reading now really stops: 512 bytes for the two `.git` files, 4 KB for `/.env` and `security.txt`, 500 KB for `robots.txt`, nothing for the home page.
+- 1.1.0 counted a sensitive file as not exposed whenever it did not recognise it: timeout, server error, bot challenge, redirect, unknown content. "Absent" now needs a 404 or 410, an HTML page, or a 403 while the home page answers normally. Everything else is "could not be checked": a warning and a line in the summary, **the job does not fail**.
+- `security.txt` was reported as missing when the server gave no answer or an error.
+- The fix for an exposed file now says to remove or block it first, then to change the secrets, purge the cache and read the access logs.
 - README: `fail-on-severity` defaults to `none` with an API key, not `critical`.
 
 ## [1.1.0] - 2026-12-09

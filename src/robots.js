@@ -5,9 +5,17 @@ const AGENTS = ['attackscout-external-check', 'attackscout-probe'];
 
 function matches(pattern, path) {
   const end = pattern.endsWith('$');
-  const parts = (end ? pattern.slice(0, -1) : pattern).split(/\*+/)
-    .map((p) => p.replace(/[.+?^${}()|[\]\\]/g, '\\$&'));
-  return new RegExp(`^${parts.join('.*')}${end ? '$' : ''}`).test(path);
+  const [first, ...rest] = (end ? pattern.slice(0, -1) : pattern).split('*');
+  if (!path.startsWith(first)) return false;
+  let at = first.length;
+  if (!rest.length) return !end || at === path.length;
+  const last = end ? rest.pop() : '';
+  for (const part of rest) {
+    const found = path.indexOf(part, at);
+    if (found < 0) return false;
+    at = found + part.length;
+  }
+  return path.length - last.length >= at && path.endsWith(last);
 }
 
 // Returns allowed(path).

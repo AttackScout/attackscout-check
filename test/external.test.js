@@ -71,7 +71,7 @@ test('e-mail : DMARC absent, p=none, SPF absent, erreur DNS', () => {
   o.dmarc = ['v=DMARC1; p=none']; o.spf = ['v=spf1 -all'];
   assert.deepStrictEqual(ids(o), ['dmarc_not_enforced']);
   o.dmarc = null; o.spf = null;
-  assert.deepStrictEqual(analyze(o, NOW).map((f) => f.severity), ['info']);
+  assert.deepStrictEqual(analyze(o, NOW).map((f) => [f.id, f.severity]), [['dmarc_unknown', 'info'], ['spf_unknown', 'info']]);
 });
 
 test('security.txt : page HTML ou sans Contact refusée', () => {
@@ -178,9 +178,72 @@ test('robots.txt interdit : fichier non demandé ; robots.txt en erreur : aucun'
   let r = await own({ ...LEAK, 'https://example.com/robots.txt': { status: 200, body: 'User-agent: *\nDisallow: /.env\n' } });
   assert.deepStrictEqual(r.o.files.map((x) => x.state), ['absent', 'absent', 'robots']);
   assert.ok(!paths(r.f).includes('https://example.com/.env'));
-  r = await own({ ...LEAK, 'https://example.com/robots.txt': { status: 503 } });
-  assert.deepStrictEqual(r.o.files.map((x) => x.state), ['robots', 'robots', 'robots']);
-  assert.strictEqual(r.f.seen.length, 4);
+  // Réponse inutilisable : rien n'est demandé, et robots.txt n'est pas accusé d'interdire.
+  for (const robots of [{ status: 503 }, { status: 429 }, { status: 302, headers: { location: 'https://ailleurs.test/robots.txt' } }]) {
+    r = await own({ ...LEAK, 'https://example.com/robots.txt': robots });
+    assert.deepStrictEqual(r.o.files.map((x) => x.state), ['unknown', 'unknown', 'unknown']);
+    assert.strictEqual(r.f.seen.length, 4);
+  }
+});
+
+test('robots.txt long : règle placée après 4 Kio respectée, jusqu’à 500 Kio', async () => {
+  const rule = 'Disallow: /.env\n';
+  const own = (size) => {
+    const f = fakeFetch({ ...LEAK, 'https://example.com/robots.txt': { status: 200, body: `User-agent: *\n${'# note\n'.repeat(size / 7)}${rule}` } });
+    return observe('example.com', { fetchImpl: f, ownSite: true, ...deps([]) }).then((o) => o.files[2].state);
+  };
+  assert.strictEqual(await own(8 * 1024), 'robots');
+  assert.strictEqual(await own(490 * 1024), 'robots');
+});
+
+test('état d’un fichier : une preuve pour « présent » comme pour « absent »', async () => {
+  const state = async (reply, home = SITE['https://example.com/']) => {
+    const f = fakeFetch({ ...SITE, 'https://example.com/': home, 'https://example.com/.env': reply });
+    const o = await observe('example.com', { fetchImpl: f, ownSite: true, ...deps([]) });
+    return o.files[2].state;
+  };
+  const down = { status: 503 };
+  const cases = [
+    ['404', { status: 404 }, 'absent'],
+    ['410', { status: 410 }, 'absent'],
+    ['403, accueil normal', { status: 403 }, 'absent'],
+    ['403, accueil en 403', { status: 403 }, 'unknown', { status: 403 }],
+    ['403, accueil en panne', { status: 403 }, 'unknown', down],
+    ['404, accueil en panne', { status: 404 }, 'absent', down],
+    ['page HTML', { status: 200, body: '\n<!-- app --><!DOCTYPE html><html></html>' }, 'absent'],
+    ['contenu non reconnu', { status: 200, body: 'bonjour' }, 'unknown'],
+    ['vide', { status: 200 }, 'unknown'],
+    ['redirection', { status: 301, headers: { location: 'https://www.example.com/.env' } }, 'unknown'],
+    ['401', { status: 401 }, 'unknown'],
+    ['429', { status: 429 }, 'unknown'],
+    ['500', { status: 500 }, 'unknown'],
+    ['défi anti-robot', { status: 403, headers: { 'cf-mitigated': 'challenge' } }, 'unknown'],
+    ['.env après 3 Kio de commentaires', { status: 200, body: `${'# note\n'.repeat(440)}DB_PASSWORD=x\n` }, 'present'],
+    ['206', { status: 206, body: 'DB_PASSWORD=x\n' }, 'present'],
+  ];
+  for (const [name, reply, expected, home] of cases) assert.strictEqual(await state(reply, home), expected, name);
+});
+
+test('dépôt déployé sur une étiquette : HEAD de 40 caractères reconnu', async () => {
+  const f = fakeFetch({ ...SITE, 'https://example.com/.git/HEAD': { status: 200, body: `${'a1'.repeat(20)}\n` } });
+  const o = await observe('example.com', { fetchImpl: f, ownSite: true, ...deps([]) });
+  assert.strictEqual(o.files[0].state, 'present');
+});
+
+test('délai total trop court : non vérifiable, jamais absent, sans échec du travail', async () => {
+  const slow = async (url, init) => new Promise((ok, no) => {
+    const t = setTimeout(() => ok(new Response(null, { status: 404 })), 5000);
+    init.signal.addEventListener('abort', () => { clearTimeout(t); no(init.signal.reason); });
+  });
+  const env = tmpEnv({ 'i-own-this-site': 'true' });
+  const { code, lines } = await quietRun(env, slow, { ...deps([['v=DMARC1; p=reject']]), timeoutMs: 40, totalMs: 100 });
+  assert.strictEqual(code, 0);
+  const md = fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  for (const f of ['/.git/HEAD', '/.git/config', '/.env']) assert.ok(md.includes(`\`${f}\` could not be checked`), f);
+  assert.match(md, /No issue found in what could be checked/);
+  assert.match(md, /not a pass and does not fail the job/);
+  for (const id of ['headers_unknown', 'security_txt_unknown', 'env_file_exposed']) assert.ok(lines.some((l) => l.startsWith(`::warning title=${id}::`)), id);
+  assert.ok(!lines.some((l) => l.includes('robots.txt disallows')));
 });
 
 test('fichier non vérifiable : jamais annoncé absent', async () => {
@@ -200,6 +263,51 @@ test('parseRobots : groupe nommé, règle la plus longue, joker, fin', () => {
   const nomme = parseRobots('User-agent: *\nDisallow: /\n\nUser-agent: autre\nUser-agent: AttackScout-Probe # sonde\nDisallow: /.git\nAllow: /.git/HEAD$');
   assert.deepStrictEqual(['/.env', '/.git/config', '/.git/HEAD'].map(nomme), [true, false, true]);
   assert.strictEqual(parseRobots('user-agent: *\r\ndisallow: /*env$')('/.env'), false);
+  const rule = (p) => parseRobots(`User-agent: *\nDisallow: ${p}`)('/.git/config');
+  assert.deepStrictEqual(['/.git', '/*/config', '*git*fig$', '/.git/config$', '/.git*'].map(rule), [false, false, false, false, false]);
+  assert.deepStrictEqual(['/.git$', '/git', '/*/confi$', '*config*git', '/.git/config*x'].map(rule), [true, true, true, true, true]);
+});
+
+test('redirection refusée : la raison, aucune requête là-bas, en-têtes non vérifiables', async () => {
+  const inside = async (host) => [{ address: { 'intra.example.com': '10.0.0.8', 'v6.example.com': 'fd00::1' }[host] || '203.0.113.7', family: host.startsWith('v6') ? 6 : 4 }];
+  const cases = [
+    ['https://ailleurs.test/', 'redirect to another site, ailleurs.test'],
+    ['https://notexample.com/', 'redirect to another site, notexample.com'],
+    ['https://example.com.ailleurs.test/', 'redirect to another site, example.com.ailleurs.test'],
+    ['http://localhost/', 'redirect to an internal name'],
+    ['http://metadata.google.internal/', 'redirect to an internal name'],
+    ['http://routeur.lan./', 'redirect to an internal name'],
+    ['https://intra.example.com/', 'redirect to an internal address'],
+    ['https://v6.example.com/', 'redirect to an internal address'],
+    ['https://example.com:8443/', 'redirect to a port'],
+    ['http://example.com:22/', 'redirect to a port'],
+    ['/.env', 'redirect to a sensitive path'],
+    ['/%2Egit/HEAD', 'redirect to a sensitive path'],
+    ['/sauvegarde.zip', 'redirect to a sensitive path'],
+    ['/wp-config.php.bak', 'redirect to a sensitive path'],
+    ['https://moi:motdepasse@example.com/', 'redirect to a non-web address'],
+    ['ftp://example.com/', 'redirect to a non-web address'],
+    ['/%zz', 'redirect to an invalid address'],
+  ];
+  for (const [location, error] of cases) {
+    const f = fakeFetch({ ...SITE, 'https://example.com/': { status: 302, headers: { location } } });
+    const o = await observe('example.com', { fetchImpl: f, lookup: inside, ...deps([]) });
+    assert.strictEqual(o.home.error, error, location);
+    assert.deepStrictEqual(paths(f), ['https://example.com/', 'http://example.com/', 'https://example.com/.well-known/security.txt'], location);
+    const [found] = analyze(o).filter((x) => x.family === 'headers');
+    assert.deepStrictEqual([found.id, found.severity], ['headers_unknown', 'info']);
+    assert.ok(!found.title.includes('motdepasse'));
+  }
+});
+
+test('redirection suivie : même site, avec ou sans www, sous-domaine public, /.well-known/', async () => {
+  const pub = async () => [{ address: '203.0.113.7', family: 4 }];
+  for (const [domain, target] of [['example.com', 'https://www.example.com/'], ['www.example.com', 'https://example.com/fr'], ['example.com', 'https://shop.example.com/'], ['example.com', 'https://example.com/.well-known/accueil']]) {
+    const f = fakeFetch({ [`https://${domain}/`]: { status: 301, headers: { location: target } }, [target]: { status: 200, headers: GOOD_HEADERS } });
+    const o = await observe(domain, { fetchImpl: f, lookup: pub, ...deps([]) });
+    assert.strictEqual(o.home.url, target);
+    assert.strictEqual(o.home.status, 200);
+  }
 });
 
 test('redirections : cinq au plus, jamais vers une adresse IP', async () => {
@@ -235,7 +343,7 @@ test('serveur local : une requête par seconde, Range, lecture limitée aux prem
     assert.deepStrictEqual(seen.map((r) => r.url), ['/', '/', '/.well-known/security.txt', '/robots.txt', '/.git/HEAD', '/.git/config', '/.env']);
     for (let i = 1; i < seen.length; i++) assert.ok(seen[i].at - seen[i - 1].at > 900, `écart ${i} : ${seen[i].at - seen[i - 1].at} ms`);
     assert.ok(seen.every((r) => r.ua === `attackscout-external-check/${version} (+https://github.com/AttackScout/attackscout-check)`));
-    assert.deepStrictEqual(seen.map((r) => r.range), [undefined, undefined, undefined, undefined, 'bytes=0-511', 'bytes=0-511', 'bytes=0-511']);
+    assert.deepStrictEqual(seen.map((r) => r.range), [undefined, undefined, undefined, undefined, 'bytes=0-511', 'bytes=0-511', 'bytes=0-4095']);
     assert.strictEqual(o.files[2].state, 'present');
     assert.ok(!JSON.stringify(o).includes('motdepasse'));
     assert.ok(sent < 32 << 20, `${sent} octets envoyés`);
