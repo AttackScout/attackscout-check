@@ -68,6 +68,16 @@ test('grade au-dessus du seuil : succès, sortie et résumé', async () => {
   });
 });
 
+test('avec clé : i-own-this-site n’ajoute aucune requête', async () => {
+  await withServer(reply(201, scan('A')), async (url, seen) => {
+    const q = quiet();
+    assert.strictEqual(await run(tmpEnv(url, { 'i-own-this-site': 'true' })), 0);
+    q.restore();
+    assert.deepStrictEqual(seen.map((r) => r.url), ['/api/v1/public/scans']);
+    assert.ok(q.lines.some((l) => l.includes('no effect with api-key')));
+  });
+});
+
 test('grade sous le seuil : échec', async () => {
   await withServer(reply(200, scan('E')), async (url) => {
     const env = tmpEnv(url, { 'min-grade': 'C' });
@@ -143,6 +153,7 @@ test('action.yml : conforme au Marketplace', () => {
   assert.match(yml, /color: 'blue'/);
   assert.match(yml, /using: 'node24'/);
   assert.match(yml.replace(/\r/g, ''), /api-key:\n {4}description: [^\n]*\n {4}required: false/);
+  assert.match(yml.replace(/\r/g, ''), /i-own-this-site:\n {4}description: [^\n]*\n {4}required: false\n {4}default: 'false'/);
 });
 
 test('evaluate : note partielle et constats remplacés', () => {
@@ -155,5 +166,8 @@ test('evaluate : note partielle et constats remplacés', () => {
 
 test('normalizeDomain', () => {
   assert.strictEqual(normalizeDomain(' HTTPS://Example.com/path?x=1 '), 'example.com');
-  assert.throws(() => normalizeDomain(''));
+  assert.strictEqual(normalizeDomain('example.com.'), 'example.com');
+  for (const bad of ['', 'localhost', '127.0.0.1', 'http://127.1/', '0x7f.1', '[::1]', 'example.com:8080', 'user@example.com', 'a b.com']) {
+    assert.throws(() => normalizeDomain(bad), /domain invalid/, bad);
+  }
 });

@@ -13,9 +13,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - id: check
-        uses: AttackScout/attackscout-check@v1.1.0
+        uses: AttackScout/attackscout-check@v1.2.0
         with:
           domain: example.com
+          # Only if this site is yours: also look for a public .git or .env.
+          # i-own-this-site: true
           fail-on-severity: critical
       - run: echo "${{ steps.check.outputs.failed-count }} issue(s), worst ${{ steps.check.outputs.worst-severity }}"
         if: always()
