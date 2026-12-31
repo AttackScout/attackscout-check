@@ -1,4 +1,5 @@
 'use strict';
+const { version } = require('../package.json');
 const { KEY_URL } = require('./links');
 
 // POST /api/v1/public/scans (200 cache, 201 nouvel audit).
@@ -11,7 +12,7 @@ async function runScan({ apiUrl, apiKey, domain, timeoutMs, fetchImpl = fetch })
       headers: {
         Authorization: `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
-        'User-Agent': 'attackscout-github-action/1.1',
+        'User-Agent': `attackscout-github-action/${version}`,
       },
       body: JSON.stringify({ domain }),
       signal: AbortSignal.timeout(timeoutMs),

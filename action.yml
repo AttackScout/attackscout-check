@@ -1,5 +1,5 @@
 name: 'AttackScout External Check'
-description: 'Check what a stranger sees of your deployed domain: headers, TLS, DMARC, security.txt, exposed files. No account.'
+description: 'Check what a stranger sees of your domain: headers, TLS, DMARC, security.txt. On your own site, exposed .git and .env too.'
 author: 'AttackScout'
 branding:
   icon: 'shield'
@@ -8,6 +8,10 @@ inputs:
   domain:
     description: 'Domain to check, for example example.com.'
     required: true
+  i-own-this-site:
+    description: 'Without api-key only. Set to true to declare that this site is yours, or that its owner authorised you in writing: the action then also looks for a public /.git/HEAD, /.git/config and /.env, and reports only present or absent.'
+    required: false
+    default: 'false'
   fail-on-severity:
     description: 'Fail if an issue has this severity or worse: low, medium, high, critical, blocking, or none. Empty: critical without api-key, none with it.'
     required: false

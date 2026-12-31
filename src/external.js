@@ -1,14 +1,23 @@
 'use strict';
 // Keyless mode: what a stranger sees of a domain, with plain public requests.
-// One DNS lookup per record, one TLS handshake, a few GET requests on
-// well-known paths. No account, no crawling, no intrusion.
+// One DNS lookup per record, one TLS handshake, a few GET requests, one per
+// second at most and per host name. No account, no crawling, no intrusion.
+// Known sensitive files are looked for only when the person running the action
+// declares that the site is theirs (ownSite).
 const dns = require('node:dns').promises;
+const net = require('node:net');
 const tls = require('node:tls');
+const { version } = require('../package.json');
+const { parseRobots } = require('./robots');
 
-const UA = 'attackscout-external-check/1.1 (+https://github.com/AttackScout/attackscout-check)';
+const UA = `attackscout-external-check/${version} (+https://github.com/AttackScout/attackscout-check)`;
+const GAP_MS = 1000; // one request per second and per host name
+const MAX_REDIRECTS = 5;
+const TEXT_BYTES = 4096; // security.txt, robots.txt
+const FILE_BYTES = 512; // sensitive files: just enough to recognise them
 
-// Exposed files: the body must prove the leak, so a soft 404 page never counts.
-const EXPOSED = [
+// Sensitive files: the first bytes must prove the leak, so a soft 404 page never counts.
+const SENSITIVE = [
   { path: '/.git/HEAD', id: 'git_head_exposed', proof: (b) => /^ref: refs\/|^[0-9a-f]{40}\s*$/.test(b.trim()) },
   { path: '/.git/config', id: 'git_config_exposed', proof: (b) => /^\s*\[core\]/m.test(b) && !/<html/i.test(b) },
   { path: '/.env', id: 'env_file_exposed', proof: (b) => !/<(html|body|!doctype)/i.test(b) && /^[A-Z][A-Z0-9_]{2,}=/m.test(b) },
@@ -49,32 +58,108 @@ function tlsProbe(host, ms) {
   });
 }
 
-async function get(fetchImpl, url, ms, redirect = 'follow') {
+// One request per GAP_MS and per host name, from start to start.
+function pacer(gapMs) {
+  const last = new Map();
+  return async (host) => {
+    for (;;) {
+      const wait = (last.has(host) ? last.get(host) + gapMs : 0) - performance.now();
+      if (wait <= 0) break;
+      await new Promise((r) => { setTimeout(r, Math.ceil(wait)); });
+    }
+    last.set(host, performance.now());
+  };
+}
+
+// Reads at most max bytes, then closes the connection: the rest is never read.
+async function firstBytes(res, max) {
+  if (!res.body) return '';
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  while (size < max) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    size += value.length;
+  }
+  await reader.cancel().catch(() => {});
+  return Buffer.concat(chunks).subarray(0, max).toString('utf8');
+}
+
+// Where a redirect leads, or an error: web addresses by name only, never an IP.
+function redirectTarget(location, from) {
+  const next = new URL(location, from);
+  if (!/^https?:$/.test(next.protocol)) throw new Error('redirect to a non-web address');
+  if (net.isIP(next.hostname.replace(/^\[|\]$/g, ''))) throw new Error('redirect to an IP address');
+  return next.href;
+}
+
+// read: bytes of the body to read (0: none). partial: ask for these bytes only.
+async function get(web, url, { read = 0, partial = false, follow = false } = {}) {
   try {
-    const res = await fetchImpl(url, { method: 'GET', redirect, headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(ms) });
-    let body = '';
-    if (res.status === 200) body = (await res.text()).slice(0, 4096);
-    else if (res.body && res.body.cancel) await res.body.cancel().catch(() => {});
-    return { ok: true, status: res.status, url: res.url || url, headers: res.headers, body };
+    for (let hop = 0; ; hop++) {
+      await web.pace(new URL(url).hostname);
+      const left = web.deadline - performance.now();
+      if (left <= 0) throw new Error('timeout');
+      const headers = { 'User-Agent': UA };
+      if (partial) headers.Range = `bytes=0-${read - 1}`;
+      const res = await web.fetchImpl(url, { method: 'GET', redirect: 'manual', headers, signal: AbortSignal.timeout(Math.ceil(Math.min(web.timeoutMs, left))) });
+      const location = res.status >= 300 && res.status < 400 ? res.headers.get('location') : '';
+      const wanted = read > 0 && (res.status === 200 || res.status === 206);
+      const body = wanted ? await firstBytes(res, read) : '';
+      if (!wanted && res.body) await res.body.cancel().catch(() => {});
+      if (!follow || !location) return { ok: true, status: res.status, url, headers: res.headers, body };
+      if (hop >= MAX_REDIRECTS) throw new Error('too many redirects');
+      url = redirectTarget(location, url);
+    }
   } catch (e) {
     return { ok: false, error: e.message };
   }
 }
 
+// present, absent or unknown. The bytes read are dropped here: never returned, shown or kept.
+function fileState(r, proof) {
+  if (!r.ok || r.status === 429 || r.status >= 500 || r.headers.get('cf-mitigated')) return 'unknown';
+  return (r.status === 200 || r.status === 206) && proof(r.body) ? 'present' : 'absent';
+}
+
+async function sensitiveFiles(web, base) {
+  const robots = await get(web, `${base}/robots.txt`, { read: TEXT_BYTES, follow: true });
+  // RFC 9309: robots.txt missing, everything is allowed; in error, nothing is.
+  const allowed = !robots.ok || robots.status >= 500 || robots.status === 429 ? () => false : parseRobots(robots.body);
+  const files = [];
+  for (const { path, id, proof } of SENSITIVE) {
+    const state = allowed(path)
+      ? fileState(await get(web, base + path, { read: FILE_BYTES, partial: true }), proof)
+      : 'robots';
+    files.push({ path, id, state });
+  }
+  return files;
+}
+
 // Collects raw observations. Every dependency can be replaced in tests.
-async function observe(domain, { fetchImpl = fetch, resolveTxt = dns.resolveTxt, probeTls = tlsProbe, timeoutMs = 15000 } = {}) {
+async function observe(domain, {
+  fetchImpl = fetch, resolveTxt = dns.resolveTxt, probeTls = tlsProbe,
+  timeoutMs = 15000, totalMs = 90000, gapMs = GAP_MS, ownSite = false,
+} = {}) {
   const base = `https://${domain}`;
-  const [tlsInfo, home, plain, dmarc, spf, secTxt, ...files] = await Promise.all([
+  const web = { fetchImpl, timeoutMs, deadline: performance.now() + totalMs, pace: pacer(gapMs) };
+  const pages = async () => {
+    const home = await get(web, `${base}/`, { follow: true });
+    const plain = await get(web, `http://${domain}/`);
+    const secTxt = await get(web, `${base}/.well-known/security.txt`, { read: TEXT_BYTES, follow: true });
+    // files: null when nobody declared the site as theirs, nothing was looked for.
+    const files = ownSite ? await sensitiveFiles(web, base) : null;
+    return { home, plain, secTxt, files };
+  };
+  const [tlsInfo, dmarc, spf, seen] = await Promise.all([
     probeTls(domain, timeoutMs),
-    get(fetchImpl, `${base}/`, timeoutMs),
-    get(fetchImpl, `http://${domain}/`, timeoutMs, 'manual'),
     txt(resolveTxt, `_dmarc.${domain}`, timeoutMs),
     txt(resolveTxt, domain, timeoutMs),
-    get(fetchImpl, `${base}/.well-known/security.txt`, timeoutMs),
-    ...EXPOSED.map((f) => get(fetchImpl, base + f.path, timeoutMs, 'manual')
-      .then((r) => ({ path: f.path, id: f.id, exposed: r.ok && r.status === 200 && f.proof(r.body) }))),
+    pages(),
   ]);
-  return { domain, tls: tlsInfo, home, plain, dmarc, spf, secTxt, files };
+  return { domain, tls: tlsInfo, dmarc, spf, ...seen };
 }
 
 function finding(id, family, severity, title, fix) {
@@ -136,9 +221,9 @@ function analyze(o, now = new Date()) {
   if (!(s && s.ok && s.status === 200 && /^contact:/im.test(s.body) && !/<html/i.test(s.body))) out.push(finding('security_txt_missing', 'disclosure', 'low', 'No /.well-known/security.txt with a Contact field', 'Publish security.txt (RFC 9116) with Contact and Expires.'));
 
   for (const f of o.files || []) {
-    if (f.exposed) out.push(finding(f.id, 'exposure', 'critical', `${f.path} is publicly readable`, `Block ${f.path} in the web server and rotate any secret it contains.`));
+    if (f.state === 'present') out.push(finding(f.id, 'exposure', 'critical', `${f.path} is publicly readable`, `Block ${f.path} in the web server and rotate any secret it contains.`));
   }
   return out;
 }
 
-module.exports = { observe, analyze, tlsProbe, EXPOSED, UA };
+module.exports = { observe, analyze, tlsProbe, SENSITIVE, UA };

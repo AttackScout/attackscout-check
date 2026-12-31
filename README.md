@@ -4,7 +4,7 @@
 
 A free GitHub Action that checks, from your CI, what a stranger on the Internet sees of your deployed domain. No account, no API key, no token: plain public requests from the runner.
 
-It fails the job on a critical setting (expired or untrusted certificate, no HTTPS, a readable `.git` or `.env`) and writes a job summary with every issue and its fix.
+It fails the job on a critical setting (expired or untrusted certificate, no HTTPS) and writes a job summary with every issue and its fix.
 
 ## Usage
 
@@ -19,12 +19,24 @@ jobs:
   external-check:
     runs-on: ubuntu-latest
     steps:
-      - uses: AttackScout/attackscout-check@v1.1.0
+      - uses: AttackScout/attackscout-check@v1.2.0
         with:
           domain: example.com
 ```
 
 No checkout is needed. Run it after your deploy step to catch a regression before your users or an attacker do.
+
+### If the site is yours
+
+Add `i-own-this-site: true` and the action also looks for a public `/.git/HEAD`, `/.git/config` or `/.env`, and fails the job if it finds one:
+
+```yaml
+        with:
+          domain: example.com
+          i-own-this-site: true
+```
+
+By setting it, you declare that the site is yours, or that its owner authorised you in writing to test it. The action cannot verify this: it is your responsibility. Do not set it for a site you only visit, nor for a name that points to a platform run by someone else (hosted shop, helpdesk, site builder). Without it, these files are never requested and the job summary says why: looking for private files without the owner's agreement can be an offence (in France, article 323-1 of the Penal Code; other countries have similar laws).
 
 ## What it checks
 
@@ -42,20 +54,32 @@ No checkout is needed. Run it after your deploy step to catch a regression befor
 | Email | DMARC record present / policy stronger than `p=none` | high / medium |
 | Email | SPF record | medium |
 | Disclosure | `/.well-known/security.txt` with a `Contact` field (RFC 9116) | low |
-| Exposure | `/.git/HEAD`, `/.git/config`, `/.env` publicly readable | critical |
+| Exposure, only with `i-own-this-site: true` | `/.git/HEAD`, `/.git/config`, `/.env` publicly readable | critical |
 
-An exposed file only counts when its content proves it (a `ref:` line, a `[core]` section, `KEY=value` lines): a single-page app that answers every path with its HTML is not flagged.
+An exposed file only counts when its first bytes prove it (a `ref:` line, a `[core]` section, `KEY=value` lines): a single-page app that answers every path with its HTML is not flagged.
 
 ## Requests made
 
-Each run sends, to the domain you name only: two TXT lookups (`_dmarc` and the domain), one TLS handshake, and six `GET` requests (home page over HTTPS and HTTP, `security.txt`, three well-known file paths). Bodies are read up to 4 KB. Redirects on the file paths are not followed. User agent: `attackscout-external-check/1.1`.
+Each run sends two TXT lookups (`_dmarc` and the domain), one TLS handshake, and three `GET` requests: the home page over HTTPS and over HTTP, and `security.txt`. Redirects of the home page and of `security.txt` are followed as a browser would, five at most, never to an IP address.
+
+With `i-own-this-site: true`, four more `GET` requests: `robots.txt`, then the three file paths. A path that `robots.txt` disallows is not requested, and the summary says so. Redirects on these paths are not followed. The action asks for the first 512 bytes only (`Range` header), stops reading there, and keeps only "present" or "absent": the content is never printed, stored or sent.
+
+- **Pace:** one request per second at most, per host name. A run takes about 3 seconds, 7 with your own site.
+- **Body read:** 4 KB at most for `security.txt` and `robots.txt`; the home page body is not read.
+- **Target:** a domain name. IP addresses and ports are refused.
+- **User agent:** `attackscout-external-check/<version> (+https://github.com/AttackScout/attackscout-check)`.
+
+### You saw this user agent in your logs
+
+Someone ran this action on your domain, from their own CI: the requests do not come from AttackScout servers, and we do not receive the result. You can block the user agent. The action does not know the AttackScout exclusion list. To stop the file checks, disallow these paths for `attackscout-external-check` in `robots.txt`.
 
 ## Inputs
 
 | Input | Default | Meaning |
 |---|---|---|
 | `domain` | required | Domain to check |
-| `fail-on-severity` | `critical` | `low`, `medium`, `high`, `critical` or `none` |
+| `i-own-this-site` | `false` | `true`: you declare that the site is yours, and the exposed files are checked too. No effect with `api-key` |
+| `fail-on-severity` | `critical`, or `none` with `api-key` | `low`, `medium`, `high`, `critical` or `none` |
 | `timeout-seconds` | `90` | Overall timeout |
 | `api-key` | empty | Optional: run the full AttackScout audit instead (see below) |
 
@@ -79,7 +103,7 @@ With a key, `min-grade` (default `C`), `fail-on-partial` and `api-url` apply. Fr
 
 ## Privacy
 
-No tracker, no telemetry. Without a key, nothing leaves the runner except the requests listed above, to the domain you name. With a key, only the domain name is sent to `https://attackscout.com`.
+No tracker, no telemetry. Without a key, nothing leaves the runner except the requests listed above, to the domain you name and where it redirects. With a key, only the domain name is sent to `https://attackscout.com`.
 
 ## Related
 

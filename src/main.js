@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const { runScan } = require('./api');
 const { observe, analyze } = require('./external');
-const { parseOptions, normalizeDomain, evaluate, summary, evaluateExternal, externalSummary } = require('./check');
+const { WHY_NOT_CHECKED, parseOptions, parseOwnSite, normalizeDomain, evaluate, summary, evaluateExternal, externalSummary } = require('./check');
 
 function input(name, env) {
   return (env[`INPUT_${name.toUpperCase()}`] || '').trim();
@@ -16,8 +16,14 @@ function setOutput(name, value, env) {
 async function runExternal(env, domain, deps) {
   const out = (n, v) => setOutput(n, v, env);
   const { failOnSeverity } = parseOptions({ failOnSeverity: input('fail-on-severity', env) || 'critical' });
-  const timeoutMs = Math.min((Number(input('timeout-seconds', env)) || 90), 60) * 1000 / 4;
-  const obs = await observe(domain, { timeoutMs, ...deps });
+  const ownSite = parseOwnSite(input('i-own-this-site', env));
+  if (ownSite) {
+    console.log(`i-own-this-site: you declare that ${domain} is yours, or that its owner authorised you in writing. Looking for /.git/HEAD, /.git/config and /.env: only "present" or "absent" is reported, never the content.`);
+  } else {
+    console.log(`::notice title=Sensitive files not checked::${WHY_NOT_CHECKED} If this site is yours, set i-own-this-site: true to look for .git and .env`);
+  }
+  const totalMs = (Number(input('timeout-seconds', env)) || 90) * 1000;
+  const obs = await observe(domain, { timeoutMs: Math.min(totalMs, 60000) / 4, totalMs, ownSite, ...deps });
   const findings = analyze(obs);
   const verdict = evaluateExternal(findings, failOnSeverity);
   out('grade', '');
@@ -26,9 +32,13 @@ async function runExternal(env, domain, deps) {
   out('scan-id', '');
   out('passed', verdict.passed);
   out('mode', 'external');
-  if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, externalSummary(domain, verdict, failOnSeverity) + '\n');
+  if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, externalSummary(domain, verdict, failOnSeverity, obs.files) + '\n');
   console.log(`AttackScout External Check: ${domain}, ${verdict.failed.length} issue(s), worst ${verdict.worst || 'none'}`);
   for (const f of verdict.failed) console.log(`${verdict.reasons.some((r) => r.endsWith(f.title)) ? '::error' : '::warning'} title=${f.id}::${f.title}. Fix: ${f.fix}`);
+  for (const f of obs.files || []) {
+    if (f.state === 'unknown') console.log(`::warning title=${f.id}::${f.path} could not be checked: this is not a pass`);
+    if (f.state === 'robots') console.log(`::notice title=${f.id}::${f.path} not checked: robots.txt disallows it`);
+  }
   return verdict.passed ? 0 : 1;
 }
 
@@ -45,6 +55,7 @@ async function run(env = process.env, fetchImpl = fetch, deps = {}) {
       failOnSeverity: input('fail-on-severity', env) || 'none',
       failOnPartial: input('fail-on-partial', env),
     });
+    if (parseOwnSite(input('i-own-this-site', env))) console.log('::notice title=AttackScout Check::i-own-this-site has no effect with api-key: the API runs the public audit only.');
     const apiUrl = input('api-url', env) || 'https://attackscout.com';
     const timeoutMs = (Number(input('timeout-seconds', env)) || 90) * 1000;
     const result = await runScan({ apiUrl, apiKey, domain, timeoutMs, fetchImpl });

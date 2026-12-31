@@ -5,7 +5,10 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { run } = require('../src/main');
-const { analyze } = require('../src/external');
+const http = require('node:http');
+const { analyze, observe, UA } = require('../src/external');
+const { parseRobots } = require('../src/robots');
+const { version } = require('../package.json');
 const { AUDIT_URL } = require('../src/links');
 
 const NOW = new Date('2026-12-09T00:00:00Z');
@@ -29,7 +32,7 @@ function good() {
     dmarc: ['v=DMARC1; p=reject; rua=mailto:d@example.com'],
     spf: ['v=spf1 -all'],
     secTxt: resp(200, {}, 'Contact: mailto:security@example.com\nExpires: 2027-12-01T00:00:00Z\n'),
-    files: [{ path: '/.git/HEAD', id: 'git_head_exposed', exposed: false }],
+    files: [{ path: '/.git/HEAD', id: 'git_head_exposed', state: 'absent' }],
   };
 }
 
@@ -89,9 +92,9 @@ test('http sans redirection vers https', () => {
 function fakeFetch(table) {
   const seen = [];
   const f = async (url, init) => {
-    seen.push({ url, method: init.method });
+    seen.push({ url, method: init.method, headers: init.headers });
     const r = table[url] || { status: 404, body: '<html>404</html>' };
-    return { status: r.status, url, headers: new Headers(r.headers || {}), text: async () => r.body || '', body: null };
+    return new Response(r.body || null, { status: r.status, headers: r.headers });
   };
   f.seen = seen;
   return f;
@@ -105,7 +108,9 @@ function tmpEnv(inputs) {
   return env;
 }
 
+// gapMs 0 : le rythme a son propre test, sur un vrai serveur.
 const deps = (dmarc) => ({
+  gapMs: 0,
   resolveTxt: async (name) => (name.startsWith('_dmarc.') ? dmarc : [['v=spf1 -all']]),
   probeTls: async () => ({ ok: true, protocol: 'TLSv1.3', authorized: true, validTo: '2099-01-01T00:00:00.000Z' }),
 });
@@ -116,25 +121,125 @@ async function quietRun(env, fetchImpl, d) {
   try { return { code: await run(env, fetchImpl, d), lines }; } finally { console.log = log; }
 }
 
-test('sans clé : .env exposé = échec critique, résumé avec le lien vers l’audit complet', async () => {
-  const f = fakeFetch({
-    'https://example.com/': { status: 200, headers: GOOD_HEADERS },
-    'http://example.com/': { status: 301, headers: { location: 'https://example.com/' } },
-    'https://example.com/.env': { status: 200, body: 'APP_KEY=base64:xxx\nDB_PASSWORD=secret\n' },
-  });
-  const env = tmpEnv();
+const SITE = {
+  'https://example.com/': { status: 200, headers: GOOD_HEADERS },
+  'http://example.com/': { status: 301, headers: { location: 'https://example.com/' } },
+};
+const LEAK = { ...SITE, 'https://example.com/.env': { status: 200, body: 'APP_KEY=base64:xxx\nDB_PASSWORD=motdepasse\n' } };
+const paths = (f) => f.seen.map((r) => r.url);
+
+test('par défaut : aucun fichier sensible demandé, et le résumé le dit', async () => {
+  for (const inputs of [{}, { 'i-own-this-site': '' }, { 'i-own-this-site': 'false' }]) {
+    const f = fakeFetch(LEAK);
+    const env = tmpEnv(inputs);
+    const { code, lines } = await quietRun(env, f, deps([['v=DMARC1; p=reject']]));
+    assert.strictEqual(code, 0);
+    assert.deepStrictEqual(paths(f), ['https://example.com/', 'http://example.com/', 'https://example.com/.well-known/security.txt']);
+    assert.ok(lines.some((l) => l.startsWith('::notice title=Sensitive files not checked') && l.includes('article 323-1')));
+    const md = fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+    assert.match(md, /\*\*not checked\*\*.*article 323-1.*i-own-this-site: true/);
+    assert.ok(md.includes(AUDIT_URL));
+    assert.ok(AUDIT_URL.includes('utm_source=github-action'));
+  }
+});
+
+test('i-own-this-site : .env présent = échec critique, contenu jamais affiché ni gardé', async () => {
+  const f = fakeFetch(LEAK);
+  const env = tmpEnv({ 'i-own-this-site': 'true' });
   const { code, lines } = await quietRun(env, f, deps([['v=DMARC1; p=reject']]));
   assert.strictEqual(code, 1);
+  assert.ok(lines.some((l) => l.startsWith('i-own-this-site: you declare that example.com is yours')));
   assert.ok(lines.some((l) => l.startsWith('::error title=env_file_exposed')));
   assert.ok(lines.some((l) => l.startsWith('::warning title=security_txt_missing')));
   const md = fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8');
+  const out = fs.readFileSync(env.GITHUB_OUTPUT, 'utf8');
   assert.match(md, /FAILED/);
-  assert.ok(md.includes(AUDIT_URL));
-  assert.ok(AUDIT_URL.includes('utm_source=github-action'));
-  assert.match(fs.readFileSync(env.GITHUB_OUTPUT, 'utf8'), /mode=external/);
-  // Requêtes légères : uniquement des GET, sur un nombre fixe d'adresses.
-  assert.ok(f.seen.every((r) => r.method === 'GET'));
-  assert.strictEqual(f.seen.length, 6);
+  assert.match(md, /`\/\.git\/HEAD` absent, `\/\.git\/config` absent, `\/\.env` \*\*present\*\*/);
+  assert.match(out, /mode=external/);
+  assert.doesNotMatch([...lines, md, out].join('\n'), /APP_KEY|DB_PASSWORD|motdepasse|base64/);
+  assert.ok(f.seen.every((r) => r.method === 'GET' && r.headers['User-Agent'] === UA));
+  assert.deepStrictEqual(paths(f).slice(3), ['/robots.txt', '/.git/HEAD', '/.git/config', '/.env'].map((p) => 'https://example.com' + p));
+  const obs = await observe('example.com', { fetchImpl: fakeFetch(LEAK), ownSite: true, ...deps([]) });
+  assert.deepStrictEqual(obs.files.at(-1), { path: '/.env', id: 'env_file_exposed', state: 'present' });
+});
+
+test('i-own-this-site : toute autre valeur est refusée, sans aucune requête', async () => {
+  for (const v of ['yes', '1', 'example.com']) {
+    const f = fakeFetch(LEAK);
+    const { code, lines } = await quietRun(tmpEnv({ 'i-own-this-site': v }), f, deps([]));
+    assert.strictEqual(code, 1);
+    assert.ok(lines.some((l) => l.includes('i-own-this-site invalid')));
+    assert.strictEqual(f.seen.length, 0);
+  }
+});
+
+test('robots.txt interdit : fichier non demandé ; robots.txt en erreur : aucun', async () => {
+  const own = (table) => { const f = fakeFetch(table); return observe('example.com', { fetchImpl: f, ownSite: true, ...deps([]) }).then((o) => ({ o, f })); };
+  let r = await own({ ...LEAK, 'https://example.com/robots.txt': { status: 200, body: 'User-agent: *\nDisallow: /.env\n' } });
+  assert.deepStrictEqual(r.o.files.map((x) => x.state), ['absent', 'absent', 'robots']);
+  assert.ok(!paths(r.f).includes('https://example.com/.env'));
+  r = await own({ ...LEAK, 'https://example.com/robots.txt': { status: 503 } });
+  assert.deepStrictEqual(r.o.files.map((x) => x.state), ['robots', 'robots', 'robots']);
+  assert.strictEqual(r.f.seen.length, 4);
+});
+
+test('fichier non vérifiable : jamais annoncé absent', async () => {
+  const env = tmpEnv({ 'i-own-this-site': 'true' });
+  const f = fakeFetch({ ...SITE, 'https://example.com/.env': { status: 503 }, 'https://example.com/.git/HEAD': { status: 403, headers: { 'cf-mitigated': 'challenge' } } });
+  const { lines } = await quietRun(env, f, deps([]));
+  assert.match(fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), /`\/\.git\/HEAD` could not be checked, `\/\.git\/config` absent, `\/\.env` could not be checked/);
+  assert.ok(lines.some((l) => l.startsWith('::warning title=env_file_exposed::/.env could not be checked')));
+});
+
+test('parseRobots : groupe nommé, règle la plus longue, joker, fin', () => {
+  assert.strictEqual(parseRobots('')('/.env'), true);
+  assert.strictEqual(parseRobots('<html>404</html>')('/.env'), true);
+  assert.strictEqual(parseRobots('User-agent: *\nDisallow: /')('/.env'), false);
+  assert.strictEqual(parseRobots('User-agent: *\nDisallow:')('/.env'), true);
+  assert.strictEqual(parseRobots('User-agent: Autre\nDisallow: /')('/.env'), true);
+  const nomme = parseRobots('User-agent: *\nDisallow: /\n\nUser-agent: autre\nUser-agent: AttackScout-Probe # sonde\nDisallow: /.git\nAllow: /.git/HEAD$');
+  assert.deepStrictEqual(['/.env', '/.git/config', '/.git/HEAD'].map(nomme), [true, false, true]);
+  assert.strictEqual(parseRobots('user-agent: *\r\ndisallow: /*env$')('/.env'), false);
+});
+
+test('redirections : cinq au plus, jamais vers une adresse IP', async () => {
+  const loop = fakeFetch({ 'https://example.com/': { status: 302, headers: { location: '/' } } });
+  let o = await observe('example.com', { fetchImpl: loop, ...deps([]) });
+  assert.strictEqual(o.home.error, 'too many redirects');
+  assert.strictEqual(paths(loop).filter((u) => u === 'https://example.com/').length, 6);
+  for (const location of ['http://127.0.0.1/', 'http://[::1]/', 'http://2130706433/']) {
+    const f = fakeFetch({ 'https://example.com/': { status: 302, headers: { location } } });
+    o = await observe('example.com', { fetchImpl: f, ...deps([]) });
+    assert.strictEqual(o.home.error, 'redirect to an IP address');
+    assert.ok(paths(f).every((u) => new URL(u).hostname === 'example.com'));
+  }
+});
+
+// Vrai serveur HTTP local, rythme par défaut.
+test('serveur local : une requête par seconde, Range, lecture limitée aux premiers octets', async () => {
+  const seen = []; let sent = 0;
+  const srv = http.createServer((req, res) => {
+    seen.push({ at: performance.now(), url: req.url, range: req.headers.range, ua: req.headers['user-agent'] });
+    if (req.url !== '/.env') { res.writeHead(404); res.end(); return; }
+    // Ignore Range et enverrait 64 Mio : l'outil coupe bien avant.
+    res.writeHead(200);
+    res.write('DB_PASSWORD=motdepasse\n');
+    const more = () => { while (!res.destroyed && sent < 64 << 20) { sent += 65536; if (!res.write(Buffer.alloc(65536, 88))) { res.once('drain', more); return; } } res.end(); };
+    more();
+  });
+  await new Promise((r) => { srv.listen(0, '127.0.0.1', r); });
+  try {
+    const local = (url, init) => fetch(`http://127.0.0.1:${srv.address().port}${new URL(url).pathname}`, init);
+    const { gapMs, ...d } = deps([]);
+    const o = await observe('example.com', { fetchImpl: local, ownSite: true, ...d });
+    assert.deepStrictEqual(seen.map((r) => r.url), ['/', '/', '/.well-known/security.txt', '/robots.txt', '/.git/HEAD', '/.git/config', '/.env']);
+    for (let i = 1; i < seen.length; i++) assert.ok(seen[i].at - seen[i - 1].at > 900, `écart ${i} : ${seen[i].at - seen[i - 1].at} ms`);
+    assert.ok(seen.every((r) => r.ua === `attackscout-external-check/${version} (+https://github.com/AttackScout/attackscout-check)`));
+    assert.deepStrictEqual(seen.map((r) => r.range), [undefined, undefined, undefined, undefined, 'bytes=0-511', 'bytes=0-511', 'bytes=0-511']);
+    assert.strictEqual(o.files[2].state, 'present');
+    assert.ok(!JSON.stringify(o).includes('motdepasse'));
+    assert.ok(sent < 32 << 20, `${sent} octets envoyés`);
+  } finally { srv.close(); srv.closeAllConnections(); }
 });
 
 test('sans clé : constats non critiques = succès par défaut, échec si le seuil baisse', async () => {
