@@ -75,7 +75,7 @@ To run that audit in CI, create a free API key (no card) at [attackscout.com](ht
           fail-on-severity: critical
 ```
 
-With a key, `min-grade` (default `C`), `fail-on-partial` and `api-url` apply. Free quotas per key: 600 requests per hour, 100 audits per day.
+With a key, `min-grade` (default `C`), `fail-on-partial` and `api-url` apply. Free quotas: 60 requests per hour and 5 audits per day per key, 10 audits per day for the whole account.
 
 ## Privacy
 
