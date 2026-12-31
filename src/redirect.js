@@ -17,6 +17,8 @@ function sameSite(host, site) {
   return host === base || host.endsWith(`.${base}`);
 }
 
+const refusal = (reason) => Object.assign(new Error(reason), { kind: 'refused' });
+
 // Returns the address to follow, or throws the reason of the refusal.
 // web: { site: domain asked for, lookup: host => [{ address, family }] }
 async function redirectTarget(location, from, { site, lookup }) {
@@ -24,18 +26,18 @@ async function redirectTarget(location, from, { site, lookup }) {
   try {
     next = new URL(location, from);
     path = decodeURIComponent(next.pathname);
-  } catch { throw new Error('redirect to an invalid address'); }
+  } catch { throw refusal('redirect to an invalid address'); }
   const host = next.hostname.replace(/^\[|\]$|\.$/g, '');
-  if (!/^https?:$/.test(next.protocol) || next.username || next.password) throw new Error('redirect to a non-web address');
-  if (net.isIP(host)) throw new Error('redirect to an IP address');
-  if (next.port) throw new Error('redirect to a port');
-  if (!host.includes('.') || INTERNAL_NAME.test(host)) throw new Error('redirect to an internal name');
-  if (!sameSite(host, site)) throw new Error(`redirect to another site, ${host}`);
-  if (SENSITIVE_PATH.test(path)) throw new Error('redirect to a sensitive path');
+  if (!/^https?:$/.test(next.protocol) || next.username || next.password) throw refusal('redirect to a non-web address');
+  if (net.isIP(host)) throw refusal('redirect to an IP address');
+  if (next.port) throw refusal('redirect to a port');
+  if (!host.includes('.') || INTERNAL_NAME.test(host)) throw refusal('redirect to an internal name');
+  if (!sameSite(host, site)) throw refusal(`redirect to another site, ${host}`);
+  if (SENSITIVE_PATH.test(path)) throw refusal('redirect to a sensitive path');
   if (host !== site) {
     // A public name can still point inside the network the action runs in.
     const addresses = await lookup(host).catch(() => []);
-    if (addresses.some((a) => INTERNAL.check(a.address, a.family === 6 ? 'ipv6' : 'ipv4'))) throw new Error('redirect to an internal address');
+    if (addresses.some((a) => INTERNAL.check(a.address, a.family === 6 ? 'ipv6' : 'ipv4'))) throw refusal('redirect to an internal address');
   }
   next.hash = '';
   return next.href;

@@ -2,7 +2,7 @@
 const fs = require('node:fs');
 const { runScan } = require('./api');
 const { observe, analyze } = require('./external');
-const { WHY_NOT_CHECKED, parseOptions, parseOwnSite, normalizeDomain, evaluate, summary, evaluateExternal, externalSummary } = require('./check');
+const { WHY_NOT_CHECKED, parseOptions, parseOwnSite, normalizeDomain, evaluate, summary, evaluateExternal, unverifiedCount, headline, movedLine, externalSummary } = require('./check');
 
 function input(name, env) {
   return (env[`INPUT_${name.toUpperCase()}`] || '').trim();
@@ -29,11 +29,13 @@ async function runExternal(env, domain, deps) {
   out('grade', '');
   out('failed-count', verdict.failed.length);
   out('worst-severity', verdict.worst);
+  out('unverified-count', unverifiedCount(verdict, obs.files));
   out('scan-id', '');
   out('passed', verdict.passed);
   out('mode', 'external');
-  if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, externalSummary(domain, verdict, failOnSeverity, obs.files) + '\n');
-  console.log(`AttackScout External Check: ${domain}, ${verdict.failed.length} issue(s), worst ${verdict.worst || 'none'}`);
+  if (env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY, externalSummary(domain, verdict, failOnSeverity, obs) + '\n');
+  console.log(`AttackScout External Check: ${domain}, ${headline(verdict, obs.files)}, ${verdict.failed.length} issue(s), worst ${verdict.worst || 'none'}`);
+  if (obs.movedTo) console.log(`::notice title=Another name serves the pages::${movedLine(domain, obs.movedTo)}`);
   for (const f of verdict.failed) console.log(`${verdict.reasons.some((r) => r.endsWith(f.title)) ? '::error' : '::warning'} title=${f.id}::${f.title}. Fix: ${f.fix}`);
   for (const f of verdict.unverified) console.log(`::warning title=${f.id}::Could not be checked, this is not a pass. ${f.title}`);
   for (const f of obs.files || []) {

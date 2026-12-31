@@ -15,7 +15,9 @@ Every release has its own section: the CI refuses a version tag without one
 
 - `i-own-this-site` input. Set it to `true` to declare that the site is yours, or that its owner authorised you in writing: the action then looks for a public `/.git/HEAD`, `/.git/config` and `/.env`.
 - The job summary says whether these files were checked, why not when they were not, and, for each one, present, absent, could not be checked, or not checked because of `robots.txt`. Only "present" can fail the job.
-- The summary lists what could not be checked (home page, `security.txt`, DMARC, SPF). It does not fail the job.
+- The summary lists what could not be checked (home page, redirect to HTTPS, `security.txt`, DMARC, SPF). It does not fail the job. Its title and the log then say "PASSED, but N checks could not be done", files included.
+- `unverified-count` output: the number of checks that could not be done, without an API key.
+- When another name of the site serves the pages, the summary and the log say so: "example.com redirects to www.example.com: set domain to it".
 
 ### Changed
 
@@ -24,7 +26,7 @@ Every release has its own section: the CI refuses a version tag without one
 - `robots.txt` is read before the sensitive files, up to 500 KB. A path it disallows is not requested. If `robots.txt` cannot be read (no answer, 429, server error), none of the files is requested and they are reported as "could not be checked".
 - At most five redirects are followed, only within the same site: the domain, with or without `www`, and its subdomains. A redirect to another site, an IP address, an internal name or address, a port or a sensitive path is refused. **If your domain redirects to another one, name the final domain**, otherwise its headers are "could not be checked".
 - IP addresses and ports are refused as `domain`.
-- A home page that cannot be read over HTTPS is "could not be checked", no longer an issue of high severity. A port 443 that does not answer is still critical.
+- Security headers are judged only on a home page that answers with a 2xx code. A block page, a 403, a 503, no answer in time or a redirect we refuse is "could not be checked". A connection cut or a redirect loop is still an issue of high severity, and a port 443 that does not answer is still critical.
 - The user agent carries the exact version.
 
 ### Fixed
@@ -32,6 +34,7 @@ Every release has its own section: the CI refuses a version tag without one
 - The README of 1.1.0 said that bodies were read up to 4 KB: they were downloaded in full, then cut. Reading now really stops: 512 bytes for the two `.git` files, 4 KB for `/.env` and `security.txt`, 500 KB for `robots.txt`, nothing for the home page.
 - 1.1.0 counted a sensitive file as not exposed whenever it did not recognise it: timeout, server error, bot challenge, redirect, unknown content. "Absent" now needs a 404 or 410, an HTML page, or a 403 while the home page answers normally. Everything else is "could not be checked": a warning and a line in the summary, **the job does not fail**.
 - `security.txt` was reported as missing when the server gave no answer or an error.
+- With `www.example.com` as `domain`, DMARC and SPF were looked for on `www.example.com` and reported as missing. They are now read on `example.com`, the domain that sends the mail.
 - The fix for an exposed file now says to remove or block it first, then to change the secrets, purge the cache and read the access logs.
 - README: `fail-on-severity` defaults to `none` with an API key, not `critical`.
 

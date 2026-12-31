@@ -45,6 +45,8 @@ outputs:
     description: 'Number of failed checks.'
   worst-severity:
     description: 'Worst severity among failed checks, empty if none.'
+  unverified-count:
+    description: 'Without api-key only. Number of checks that could not be done. They do not fail the job: test this output if you want them to.'
   scan-id:
     description: 'Audit identifier, with api-key only.'
   passed:

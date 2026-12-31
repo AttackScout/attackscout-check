@@ -246,6 +246,90 @@ test('délai total trop court : non vérifiable, jamais absent, sans échec du t
   assert.ok(!lines.some((l) => l.includes('robots.txt disallows')));
 });
 
+const read = (env) => [fs.readFileSync(env.GITHUB_STEP_SUMMARY, 'utf8'), fs.readFileSync(env.GITHUB_OUTPUT, 'utf8')];
+const SEC = { 'https://example.com/.well-known/security.txt': { status: 200, body: 'Contact: mailto:s@example.com\n' } };
+const REJECT = [['v=DMARC1; p=reject']];
+
+test('titre : PASSED seul si tout est vérifié, sinon le nombre, fichiers compris', async () => {
+  const run1 = async (table, inputs, dmarc = REJECT) => {
+    const env = tmpEnv(inputs);
+    const { code, lines } = await quietRun(env, fakeFetch({ ...SITE, ...SEC, ...table }), deps(dmarc));
+    const [md, out] = read(env);
+    return { code, title: md.split('\n')[0], log: lines.find((l) => l.startsWith('AttackScout External Check:')), out };
+  };
+  const own = { 'i-own-this-site': 'true' };
+  const cases = [
+    ['tout vérifié', {}, {}, 0, 'PASSED', 0],
+    ['tout vérifié, fichiers compris', {}, own, 0, 'PASSED', 0],
+    ['un fichier inconnu', { 'https://example.com/.env': { status: 500 } }, own, 0, 'PASSED, but 1 check could not be done', 1],
+    ['robots.txt en interdit deux', { 'https://example.com/robots.txt': { status: 200, body: 'User-agent: *\nDisallow: /.git\n' } }, own, 0, 'PASSED, but 2 checks could not be done', 2],
+    ['accueil 503 et trois fichiers', { 'https://example.com/': { status: 503 }, 'https://example.com/robots.txt': { status: 503 } }, own, 0, 'PASSED, but 4 checks could not be done', 4],
+    ['un fichier présent, un inconnu', { 'https://example.com/.env': { status: 200, body: 'DB_PASSWORD=x\n' }, 'https://example.com/.git/HEAD': { status: 500 } }, own, 1, 'FAILED, and 1 check could not be done', 1],
+  ];
+  for (const [name, table, inputs, code, verdict, count] of cases) {
+    const r = await run1(table, inputs);
+    assert.strictEqual(r.code, code, name);
+    assert.strictEqual(r.title, `## AttackScout External Check: example.com - ${verdict}`, name);
+    assert.ok(r.log.startsWith(`AttackScout External Check: example.com, ${verdict}, `), `${name} : ${r.log}`);
+    assert.match(r.out, new RegExp(`^unverified-count=${count}$`, 'm'), name);
+  }
+});
+
+test('en-têtes : jugés seulement sur un accueil en 2xx', async () => {
+  const headers = async (home) => {
+    const o = await observe('example.com', { fetchImpl: fakeFetch({ ...SITE, ...SEC, 'https://example.com/': home }), ...deps(REJECT) });
+    return analyze(o).filter((f) => f.family === 'headers').map((f) => [f.id, f.severity]);
+  };
+  for (const home of [{ status: 403 }, { status: 503 }, { status: 429 }, { status: 404 }, { status: 500 }, { status: 304 }, { status: 200, headers: { 'cf-mitigated': 'challenge' } }]) {
+    assert.deepStrictEqual(await headers(home), [['headers_unknown', 'info']], JSON.stringify(home));
+  }
+  assert.strictEqual((await headers({ status: 200 })).length, 5);
+  assert.strictEqual((await headers({ status: 204 })).length, 5);
+});
+
+test('accueil : coupure ou boucle = high ; délai dépassé ou redirection refusée = non vérifiable', async () => {
+  const headers = async (home) => {
+    const f = fakeFetch({ ...SITE, ...SEC, 'https://example.com/': home || { status: 200 } });
+    const fetchImpl = async (url, init) => { if (url === 'https://example.com/' && home.error) throw home.error; return f(url, init); };
+    const o = await observe('example.com', { fetchImpl, ...deps(REJECT) });
+    return analyze(o).filter((x) => x.family === 'headers').map((x) => [x.id, x.severity]);
+  };
+  assert.deepStrictEqual(await headers({ error: new TypeError('fetch failed') }), [['homepage_unreachable', 'high']]);
+  assert.deepStrictEqual(await headers({ status: 302, headers: { location: '/' } }), [['homepage_unreachable', 'high']]);
+  assert.deepStrictEqual(await headers({ error: new DOMException('The operation was aborted due to timeout', 'TimeoutError') }), [['headers_unknown', 'info']]);
+  assert.deepStrictEqual(await headers({ status: 302, headers: { location: 'https://ailleurs.test/' } }), [['headers_unknown', 'info']]);
+});
+
+test('http:// : panne ou délai = non vérifiable ; port fermé = rien à rediriger', () => {
+  const o = good();
+  for (const plain of [resp(503), { ok: false, error: 'timeout', kind: 'timeout' }]) {
+    o.plain = plain;
+    assert.deepStrictEqual(analyze(o, NOW).map((f) => [f.id, f.severity]), [['http_redirect_unknown', 'info']]);
+  }
+  o.plain = { ok: false, error: 'fetch failed', kind: 'failed' };
+  assert.deepStrictEqual(ids(o), []);
+});
+
+test('domaine nu vers www : le résumé et le journal disent quel nom donner', async () => {
+  const table = {
+    'https://example.com/': { status: 301, headers: { location: 'https://www.example.com/' } },
+    'https://www.example.com/': { status: 200, headers: GOOD_HEADERS },
+  };
+  const d = { ...deps(REJECT), lookup: async () => [{ address: '203.0.113.7', family: 4 }] };
+  const advice = 'example.com redirects to www.example.com: set domain to it';
+  let env = tmpEnv();
+  let r = await quietRun(env, fakeFetch(table), d);
+  assert.ok(read(env)[0].includes(`**${advice}.**`));
+  assert.ok(r.lines.some((l) => l.startsWith('::notice title=') && l.endsWith(`::${advice}`)));
+  // Conseil suivi : plus d'avis, et DMARC et SPF restent lus sur example.com.
+  env = tmpEnv({ domain: 'www.example.com' });
+  const asked = [];
+  r = await quietRun(env, fakeFetch(table), { ...d, resolveTxt: async (name) => { asked.push(name); return d.resolveTxt(name); } });
+  assert.ok(!read(env)[0].includes('set domain to it'));
+  assert.deepStrictEqual(asked.sort(), ['_dmarc.example.com', 'example.com']);
+  assert.ok(!r.lines.some((l) => l.includes('dmarc_missing') || l.includes('spf_missing')));
+});
+
 test('fichier non vérifiable : jamais annoncé absent', async () => {
   const env = tmpEnv({ 'i-own-this-site': 'true' });
   const f = fakeFetch({ ...SITE, 'https://example.com/.env': { status: 503 }, 'https://example.com/.git/HEAD': { status: 403, headers: { 'cf-mitigated': 'challenge' } } });

@@ -67,13 +67,24 @@ By setting `i-own-this-site: true`, you declare that the site is yours, or that 
 
 An exposed file only counts when its first bytes prove it (a `ref:` line, a `[core]` section, `KEY=value` lines): a single-page app that answers every path with its HTML is not flagged.
 
-A check that got no usable answer (home page unreachable, DNS error, `security.txt` in error) is listed as "could not be checked". It does not fail the job either.
+A check that got no usable answer is listed as "could not be checked" and does not fail the job either: no answer in time, block page, 403 or server error on the home page, DNS error, redirect to another site. Security headers are judged only on a home page that answers with a 2xx code. A home page whose connection is cut or that redirects in a loop stays an issue of high severity.
+
+The title of the summary and the log then say, for example, "PASSED, but 2 checks could not be done", and the output `unverified-count` gives the number (the security headers count as one check). To fail the job on them:
+
+```yaml
+      - id: check
+        uses: AttackScout/attackscout-check@v1.2.0
+        with:
+          domain: example.com
+      - if: steps.check.outputs.unverified-count != '0'
+        run: exit 1
+```
 
 ## Requests made
 
-Each run sends two TXT lookups (`_dmarc` and the domain), one TLS handshake, and three `GET` requests: the home page over HTTPS and over HTTP, and `security.txt`. Redirects of the home page and of `security.txt` are followed, five at most, and only within the same site: the domain you name, with or without `www`, and its subdomains. A redirect to another site, an IP address, an internal name or address, a port or a sensitive path is refused, and the check becomes "could not be checked". If `example.fr` redirects to `example.com`, name `example.com`.
+Each run sends two TXT lookups (`_dmarc` and the domain, without `www`), one TLS handshake, and three `GET` requests: the home page over HTTPS and over HTTP, and `security.txt`. Redirects of the home page and of `security.txt` are followed, five at most, and only within the same site: the domain you name, with or without `www`, and its subdomains. A redirect to another site, an IP address, an internal name or address, a port or a sensitive path is refused, and the check becomes "could not be checked". If `example.fr` redirects to `example.com`, name `example.com`.
 
-With `i-own-this-site: true`, four more `GET` requests: `robots.txt`, then the three file paths. A path that `robots.txt` disallows is not requested, and the summary says so. Redirects on these paths are not followed: if `example.com` redirects to `www.example.com`, name `www.example.com`, otherwise the answer is "could not be checked". The action asks for the first bytes only (`Range` header: 512 for the two `.git` files, 4096 for `/.env`), stops reading there, and keeps only the answer: the content is never printed, stored or sent.
+With `i-own-this-site: true`, four more `GET` requests: `robots.txt`, then the three file paths. A path that `robots.txt` disallows is not requested, and the summary says so. Redirects on these paths are not followed: if `example.com` redirects to `www.example.com`, name `www.example.com`, otherwise the answer is "could not be checked". The summary and the log tell you: "example.com redirects to www.example.com: set domain to it". The action asks for the first bytes only (`Range` header: 512 for the two `.git` files, 4096 for `/.env`), stops reading there, and keeps only the answer: the content is never printed, stored or sent.
 
 - **Pace:** one request per second at most, per host name. A run takes about 3 seconds, 7 with your own site.
 - **Body read:** 4 KB at most for `security.txt`, 500 KB for `robots.txt`; the home page body is not read.
@@ -94,7 +105,7 @@ Someone ran this action on your domain, from their own CI: the requests do not c
 | `timeout-seconds` | `90` | Overall timeout |
 | `api-key` | empty | Optional: run the full AttackScout audit instead (see below) |
 
-Outputs: `mode`, `failed-count`, `worst-severity`, `passed`, and with an API key `grade` and `scan-id`.
+Outputs: `mode`, `failed-count`, `worst-severity`, `passed`, without an API key `unverified-count`, and with an API key `grade` and `scan-id`.
 
 ## Full audit, optional
 

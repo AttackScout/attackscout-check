@@ -107,11 +107,15 @@ async function get(web, url, { read = 0, partial = false, follow = false } = {})
       url = await redirectTarget(location, url, web);
     }
   } catch (e) {
-    return { ok: false, error: e.message };
+    // kind: refused (a redirect we do not follow), timeout, or failed (cut, loop).
+    const timeout = e.name === 'TimeoutError' || e.message === 'timeout';
+    return { ok: false, error: timeout ? 'timeout' : e.message, kind: e.kind || (timeout ? 'timeout' : 'failed') };
   }
 }
 
 const blocked = (r) => !r.ok || r.status === 429 || r.status >= 500 || Boolean(r.headers.get('cf-mitigated'));
+// The page itself: not an error, not a block page, not a bot challenge.
+const answers = (r) => Boolean(r) && !blocked(r) && r.status >= 200 && r.status < 300;
 const isPage = (body) => /^\s*(<!--[^]*?-->\s*)*<(!doctype html|html|head|body)\b/i.test(body);
 
 // present, absent or unknown. The bytes read are dropped here: never returned, shown or kept.
@@ -128,7 +132,7 @@ function fileState(r, proof, homeAnswers) {
 }
 
 async function sensitiveFiles(web, base, home) {
-  const homeAnswers = !blocked(home) && home.status >= 200 && home.status < 300;
+  const homeAnswers = answers(home);
   const robots = await get(web, `${base}/robots.txt`, { read: ROBOTS_BYTES, follow: true });
   // RFC 9309: no robots.txt (4xx), everything is allowed. Unreachable or in error,
   // nothing is requested, and the files are "unknown": robots.txt did not refuse them.
@@ -151,6 +155,8 @@ async function observe(domain, {
   timeoutMs = 15000, totalMs = 90000, gapMs = GAP_MS, ownSite = false,
 } = {}) {
   const base = `https://${domain}`;
+  // Mail is sent from example.com, not from www.example.com.
+  const mailDomain = domain.replace(/^www\./, '');
   const web = { site: domain, lookup: (host) => timed(lookup(host), timeoutMs), fetchImpl, timeoutMs, deadline: performance.now() + totalMs, pace: pacer(gapMs) };
   const pages = async () => {
     const home = await get(web, `${base}/`, { follow: true });
@@ -162,11 +168,13 @@ async function observe(domain, {
   };
   const [tlsInfo, dmarc, spf, seen] = await Promise.all([
     probeTls(domain, timeoutMs),
-    txt(resolveTxt, `_dmarc.${domain}`, timeoutMs),
-    txt(resolveTxt, domain, timeoutMs),
+    txt(resolveTxt, `_dmarc.${mailDomain}`, timeoutMs),
+    txt(resolveTxt, mailDomain, timeoutMs),
     pages(),
   ]);
-  return { domain, tls: tlsInfo, dmarc, spf, ...seen };
+  // The home page is served by another name of the site: that is the one to check.
+  const served = seen.home.ok ? new URL(seen.home.url).hostname : domain;
+  return { domain, mailDomain, movedTo: served === domain ? '' : served, tls: tlsInfo, dmarc, spf, ...seen };
 }
 
 function finding(id, family, severity, title, fix) {
@@ -191,8 +199,9 @@ function analyze(o, now = new Date()) {
     else if (t.protocol === 'TLSv1.2') out.push(finding('tls13_missing', 'tls', 'low', 'TLS 1.3 not negotiated', 'Enable TLS 1.3 on the server or CDN.'));
   }
 
-  const h = o.home && o.home.ok ? o.home.headers : null;
-  if (h) {
+  const home = o.home || { ok: false, error: 'error', kind: 'failed' };
+  if (answers(home)) {
+    const h = home.headers;
     const hsts = h.get('strict-transport-security') || '';
     const maxAge = Number((hsts.match(/max-age=(\d+)/i) || [])[1] || 0);
     if (!hsts) out.push(finding('hsts_missing', 'headers', 'high', 'No Strict-Transport-Security header', 'Add Strict-Transport-Security: max-age=31536000; includeSubDomains'));
@@ -202,12 +211,17 @@ function analyze(o, now = new Date()) {
     if (!/nosniff/i.test(h.get('x-content-type-options') || '')) out.push(finding('nosniff_missing', 'headers', 'low', 'No X-Content-Type-Options: nosniff', 'Add X-Content-Type-Options: nosniff'));
     if (!h.get('x-frame-options') && !/frame-ancestors/i.test(csp)) out.push(finding('clickjacking_unprotected', 'headers', 'medium', 'No X-Frame-Options and no CSP frame-ancestors', "Add Content-Security-Policy: frame-ancestors 'self'"));
     if (!h.get('referrer-policy')) out.push(finding('referrer_policy_missing', 'headers', 'low', 'No Referrer-Policy header', 'Add Referrer-Policy: strict-origin-when-cross-origin'));
-  } else if (t.ok && t.authorized) {
-    out.push(finding('headers_unknown', 'headers', 'info', `Security headers: the home page could not be read over HTTPS (${(o.home && o.home.error) || 'error'})`, 'Check that the site answers on https://, or name the domain it redirects to.'));
+  } else if (home.kind === 'failed' && t.ok && t.authorized) {
+    out.push(finding('homepage_unreachable', 'headers', 'high', `Home page did not answer over HTTPS (${home.error})`, 'Check that the site answers on https:// and does not redirect in a loop.'));
+  } else {
+    out.push(finding('headers_unknown', 'headers', 'info', `Security headers: no home page to read over HTTPS (${home.ok ? `answer ${home.status}` : home.error})`,
+      home.kind === 'refused' ? 'Name the domain that serves the pages.' : 'Check that the site answers on https:// and does not block this runner.'));
   }
 
   const p = o.plain;
-  if (p && p.ok) {
+  if (p && (p.ok ? blocked(p) : p.kind === 'timeout')) {
+    out.push(finding('http_redirect_unknown', 'headers', 'info', `Redirect from http:// to https://: no usable answer (${p.error || p.status})`, 'Retry later.'));
+  } else if (p && p.ok) {
     const loc = p.headers.get('location') || '';
     if (!(p.status >= 300 && p.status < 400 && /^https:\/\//i.test(loc))) out.push(finding('http_not_redirected', 'headers', 'medium', `http:// answers ${p.status} without redirecting to https://`, 'Redirect all http:// requests to https:// with a 301.'));
   }
@@ -216,7 +230,7 @@ function analyze(o, now = new Date()) {
     out.push(finding('dmarc_unknown', 'email', 'info', 'DMARC lookup failed (DNS error)', 'Retry later.'));
   } else {
     const rec = (o.dmarc || []).find((r) => /^v=DMARC1/i.test(r.trim()));
-    if (!rec) out.push(finding('dmarc_missing', 'email', 'high', 'No DMARC record: anyone can send email as this domain', `Publish a TXT record at _dmarc.${o.domain}: v=DMARC1; p=none; rua=mailto:you@${o.domain} then move to p=reject.`));
+    if (!rec) out.push(finding('dmarc_missing', 'email', 'high', 'No DMARC record: anyone can send email as this domain', `Publish a TXT record at _dmarc.${o.mailDomain || o.domain}: v=DMARC1; p=none; rua=mailto:you@${o.mailDomain || o.domain} then move to p=reject.`));
     else {
       const pol = ((rec.match(/(?:^|;)\s*p\s*=\s*(\w+)/i) || [])[1] || '').toLowerCase();
       if (pol === 'none' || !pol) out.push(finding('dmarc_not_enforced', 'email', 'medium', 'DMARC policy is p=none (monitoring only)', 'Move to p=quarantine, then p=reject, once reports are clean.'));
@@ -226,7 +240,7 @@ function analyze(o, now = new Date()) {
   if (Array.isArray(o.spf) && !o.spf.some((r) => /^v=spf1/i.test(r.trim()))) out.push(finding('spf_missing', 'email', 'medium', 'No SPF record', 'Publish a TXT record: v=spf1 -all if the domain sends no email, otherwise list your senders.'));
 
   const s = o.secTxt;
-  if (s && (!s.ok || s.status === 429 || s.status >= 500)) out.push(finding('security_txt_unknown', 'disclosure', 'info', `security.txt: no usable answer (${s.error || s.status})`, 'Retry later.'));
+  if (s && (blocked(s) || (s.status === 403 && !answers(home)))) out.push(finding('security_txt_unknown', 'disclosure', 'info', `security.txt: no usable answer (${s.error || s.status})`, 'Retry later.'));
   else if (!(s && s.ok && s.status === 200 && /^contact:/im.test(s.body) && !/<html/i.test(s.body))) out.push(finding('security_txt_missing', 'disclosure', 'low', 'No /.well-known/security.txt with a Contact field', 'Publish security.txt (RFC 9116) with Contact and Expires.'));
 
   for (const f of o.files || []) {

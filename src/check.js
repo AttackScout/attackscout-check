@@ -133,16 +133,32 @@ function filesLine(files) {
   return `Sensitive files, declared as your own site: ${files.map((f) => `\`${f.path}\` ${FILE_STATES[f.state]}`).join(', ')}.${files.some((f) => f.state !== 'present' && f.state !== 'absent') ? ' A file that could not be checked, or was not, is not a pass and does not fail the job.' : ''}`;
 }
 
-function externalSummary(domain, verdict, failOnSeverity, files = null) {
+// Checks that could not be done, files included when the site was declared as one's own.
+// The five security headers are read together and count as one.
+function unverifiedCount(verdict, files) {
+  return verdict.unverified.length + (files || []).filter((f) => f.state === 'unknown' || f.state === 'robots').length;
+}
+
+// PASSED alone is said only when everything was checked.
+function headline(verdict, files) {
+  const n = unverifiedCount(verdict, files);
+  if (!n) return verdict.passed ? 'PASSED' : 'FAILED';
+  return `${verdict.passed ? 'PASSED, but' : 'FAILED, and'} ${n} check${n > 1 ? 's' : ''} could not be done`;
+}
+
+const movedLine = (domain, movedTo) => `${domain} redirects to ${movedTo}: set domain to it`;
+
+function externalSummary(domain, verdict, failOnSeverity, { files = null, movedTo = '' } = {}) {
   const lines = [
-    `## AttackScout External Check: ${esc(domain)}`,
+    `## AttackScout External Check: ${esc(domain)} - ${headline(verdict, files)}`,
     '',
-    `${verdict.passed ? 'PASSED' : 'FAILED'} - ${verdict.failed.length} issue(s) visible from the Internet` +
+    `${verdict.failed.length} issue(s) visible from the Internet` +
       (verdict.worst ? `, worst severity **${verdict.worst}**` : ''),
     '',
     `Threshold: fail-on-severity ${failOnSeverity}`,
     '',
   ];
+  if (movedTo) lines.push(`**${esc(movedLine(domain, movedTo))}.** The certificate and the sensitive files are checked on the name you give.`, '');
   if (verdict.failed.length) {
     lines.push('| Severity | Family | Issue | Fix |', '|---|---|---|---|');
     const sorted = [...verdict.failed].sort((a, b) => SEVERITIES.indexOf(b.severity) - SEVERITIES.indexOf(a.severity));
@@ -162,4 +178,4 @@ function externalSummary(domain, verdict, failOnSeverity, files = null) {
   return lines.join('\n');
 }
 
-module.exports = { WHY_NOT_CHECKED, parseOptions, parseOwnSite, normalizeDomain, evaluate, summary, evaluateExternal, externalSummary, GRADES, SEVERITIES };
+module.exports = { WHY_NOT_CHECKED, parseOptions, parseOwnSite, normalizeDomain, evaluate, summary, evaluateExternal, unverifiedCount, headline, movedLine, externalSummary, GRADES, SEVERITIES };
